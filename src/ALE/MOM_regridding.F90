@@ -127,6 +127,15 @@ type, public :: regridding_CS ; private
   !> Depth below which time-filtering of grid is applied at full effect [H ~> m or kg m-2]
   real :: depth_of_time_filter_deep = 0.
 
+  !> The i block size of the block regridding routines, or 0 for the full i extent [nondim]
+  integer :: niblock = 0
+  !> The j block size of the block regridding routines, or 0 for the full j extent [nondim]
+#ifdef __NVCOMPILER_OPENMP_GPU
+  integer :: njblock = 0
+#else
+  integer :: njblock = 1
+#endif
+
   !> Fraction (between 0 and 1) of compressibility to add to potential density
   !! profiles when interpolating for target grid positions [nondim]
   real :: compressibility_fraction = 0.
@@ -152,9 +161,6 @@ type, public :: regridding_CS ; private
   type(hycom_CS),  pointer :: hycom_CS  => null() !< Control structure for hybrid coordinate generator
   type(adapt_CS),  pointer :: adapt_CS  => null() !< Control structure for adaptive coordinate generator
   type(hybgen_regrid_CS), pointer :: hybgen_CS => NULL() !< Control structure for hybgen regridding
-
-  integer :: niblock = 0 !< The i-direction block size used in the z* grid generation [nondim]
-  integer :: njblock = 0 !< The j-direction block size used in the z* grid generation [nondim]
 
 end type
 
@@ -1249,8 +1255,7 @@ subroutine regridding_main( remapCS, CS, G, GV, US, h, tv, h_new, dzInterface, &
   real :: Z_to_H  ! A conversion factor used by some routines to convert coordinate
                   ! parameters to depth units [H Z-1 ~> nondim or kg m-3]
   character(len=128) :: mesg    ! A string for error messages
-  logical :: neg_h ! True if there are negative thicknesses in h
-  integer :: i, j, k, nz
+  integer :: i, j, k
 
   if (present(PCM_cell)) PCM_cell(:,:,:) = .false.
 
@@ -1265,14 +1270,17 @@ subroutine regridding_main( remapCS, CS, G, GV, US, h, tv, h_new, dzInterface, &
     call MOM_error(FATAL, "Regridding_main called in fully non-Boussinesq mode with "//trim(mesg))
   endif
 
-  nz = GV%ke
-  !$omp target enter data map(alloc: nom_depth_H)
+  ! The block routines only support the ZSTAR coordinate without an ice shelf.
+  if ((CS%regridding_scheme == REGRIDDING_ZSTAR) .and. .not.present(frac_shelf_h)) then
+    call regridding_main_block(CS, G, GV, h, tv, h_new, dzInterface, Z_to_H)
+    return
+  endif
+#ifdef __NVCOMPILER_OPENMP_GPU
+  if (CS%regridding_scheme == REGRIDDING_ZSTAR) call MOM_error(FATAL, "MOM_regridding, regridding_main: "//&
+      "GPU builds do not support an ice shelf with the ZSTAR coordinate.")
+#endif
 
   if (allocated(tv%SpV_avg)) then  ! This is the fully non-Boussinesq case
-#ifdef __NVCOMPILER_OPENMP_GPU
-    call MOM_error(FATAL, "regridding_main: Non-Boussinesq regridding is not supported in GPU builds.")
-#endif
-    !$omp target update from(h)
     do j=G%jsc-1,G%jec+1 ; do i=G%isc-1,G%iec+1
       tot_h(i,j) = 0.0 ; tot_dz(i,j) = 0.0
     enddo ; enddo
@@ -1287,19 +1295,10 @@ subroutine regridding_main( remapCS, CS, G, GV, US, h, tv, h_new, dzInterface, &
         nom_depth_H(i,j) = 0.0
       endif
     enddo ; enddo
-    !$omp target update to(nom_depth_H)
   else
-    do concurrent (j=G%jsc-1:G%jec+1, i=G%isc-1:G%iec+1)
+    do j=G%jsc-1,G%jec+1 ; do i=G%isc-1,G%iec+1
       nom_depth_H(i,j) = max(G%meanSL(i,j) + G%bathyT(i,j), 0.0) * Z_to_H
-    enddo
-  endif
-
-  if ((CS%regridding_scheme /= REGRIDDING_ZSTAR) .and. (CS%regridding_scheme /= REGRIDDING_SIGMA_SHELF_ZSTAR)) then
-#ifdef __NVCOMPILER_OPENMP_GPU
-    call MOM_error(FATAL, "regridding_main: Only the z* coordinate is supported in GPU builds.")
-#endif
-    ! The other coordinates are generated on the host.
-    !$omp target update from(h, nom_depth_H, dzInterface, h_new)
+    enddo ; enddo
   endif
 
   select case ( CS%regridding_scheme )
@@ -1312,23 +1311,18 @@ subroutine regridding_main( remapCS, CS, G, GV, US, h, tv, h_new, dzInterface, &
       call calc_h_new_by_dz(CS, G, GV, h, dzInterface, h_new)
     case ( REGRIDDING_SIGMA )
       call build_sigma_grid( CS, G, GV, h, nom_depth_H, dzInterface )
-      !$omp target update to(dzInterface)
       call calc_h_new_by_dz(CS, G, GV, h, dzInterface, h_new)
     case ( REGRIDDING_RHO )
       call build_rho_grid( G, GV, G%US, h, nom_depth_H, tv, dzInterface, remapCS, CS, frac_shelf_h )
-      !$omp target update to(dzInterface)
       call calc_h_new_by_dz(CS, G, GV, h, dzInterface, h_new)
     case ( REGRIDDING_HYCOM1 )
       call build_grid_HyCOM1( G, GV, G%US, h, nom_depth_H, tv, h_new, dzInterface, remapCS, CS, &
                               frac_shelf_h, zScale=Z_to_H )
-      !$omp target update to(dzInterface, h_new)
     case ( REGRIDDING_HYBGEN )
       call hybgen_regrid(G, GV, G%US, h, nom_depth_H, tv, CS%hybgen_CS, dzInterface, PCM_cell)
-      !$omp target update to(dzInterface)
       call calc_h_new_by_dz(CS, G, GV, h, dzInterface, h_new)
     case ( REGRIDDING_ADAPTIVE )
       call build_grid_adaptive(G, GV, G%US, h, nom_depth_H, tv, dzInterface, remapCS, CS)
-      !$omp target update to(dzInterface)
       call calc_h_new_by_dz(CS, G, GV, h, dzInterface, h_new)
 
     case ( REGRIDDING_ARBITRARY )
@@ -1347,24 +1341,121 @@ subroutine regridding_main( remapCS, CS, G, GV, US, h, tv, h_new, dzInterface, &
     endif ; enddo ; enddo
   endif
 #endif
-  neg_h = .false.
-  do concurrent (k=1:nz, j=G%jsc:G%jec, i=G%isc:G%iec, G%mask2dT(i,j) > 0.) DO_LOCALITY(reduce(.or.: neg_h))
-    neg_h = neg_h .or. (h(i,j,k) < 0.0)
-  enddo
-  if (neg_h) then
-    ! Report the first column with a negative thickness on the host.
-    !$omp target update from(h, h_new)
-    do j=G%jsc,G%jec ; do i=G%isc,G%iec ; if (G%mask2dT(i,j) > 0.) then
-      if (minval(h(i,j,:)) < 0.0) then
-        write(0,*) 'regridding_main check_grid: i,j=', i, j, 'h_new(i,j,:)=', h_new(i,j,:)
-        call MOM_error(FATAL, "regridding_main: negative thickness encountered.")
-      endif
-    endif ; enddo ; enddo
-  endif
-
-  !$omp target exit data map(delete: nom_depth_H)
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec ; if (G%mask2dT(i,j) > 0.) then
+    if (minval(h(i,j,:)) < 0.0) then
+      write(0,*) 'regridding_main check_grid: i,j=', i, j, 'h_new(i,j,:)=', h_new(i,j,:)
+      call MOM_error(FATAL, "regridding_main: negative thickness encountered.")
+    endif
+  endif ; enddo ; enddo
 
 end subroutine regridding_main
+
+!> Builds a new ZSTAR grid and the change in interface positions with the block routines, as in the
+!! ZSTAR branch of regridding_main without an ice shelf.
+subroutine regridding_main_block(CS, G, GV, h, tv, h_new, dzInterface, Z_to_H)
+  type(regridding_CS),                        intent(in)    :: CS     !< Regridding control structure
+  type(ocean_grid_type),                      intent(in)    :: G      !< Ocean grid structure
+  type(verticalGrid_type),                    intent(in)    :: GV     !< Ocean vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)),  intent(in)    :: h      !< Current 3D grid obtained after
+                                                                      !! the last time step [H ~> m or kg m-2]
+  type(thermo_var_ptrs),                      intent(in)    :: tv     !< Thermodynamical variables (T, S, ...)
+  real, dimension(SZI_(G),SZJ_(G),CS%nk),     intent(inout) :: h_new  !< New 3D grid consistent with target
+                                                                      !! coordinate [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),CS%nk+1),   intent(inout) :: dzInterface !< The change in position of each
+                                                                      !! interface [H ~> m or kg m-2]
+  real,                                       intent(in)    :: Z_to_H !< A conversion factor from the
+                                                                      !! coordinate units to thickness
+                                                                      !! units [H Z-1 ~> nondim or kg m-3]
+  ! Local variables
+  real :: nom_depth_H(SZI_(G),SZJ_(G))  !< The nominal ocean depth at each point in thickness units [H ~> m or kg m-2]
+  logical :: neg_h ! True if any input thickness is negative
+  integer :: nii, njj ! The i and j block sizes
+  integer :: i, j, k, nki
+
+  ! Arrays that are already on the device are used there, while the others are copied.
+  !$omp target enter data map(to: h, h_new, dzInterface) map(alloc: nom_depth_H)
+
+  if (allocated(tv%SpV_avg)) then  ! This is the fully non-Boussinesq case
+    call nominal_depth_nonBous(G, GV, h, tv%SpV_avg, nom_depth_H)
+  else
+    do concurrent (j=G%jsc-1:G%jec+1, i=G%isc-1:G%iec+1)
+      nom_depth_H(i,j) = max(G%meanSL(i,j) + G%bathyT(i,j), 0.0) * Z_to_H
+    enddo
+  endif
+
+  nii = CS%niblock ; if (nii == 0) nii = G%iec - G%isc + 3
+  njj = CS%njblock ; if (njj == 0) njj = G%jec - G%jsc + 3
+  call build_zstar_grid_block(CS, G, GV, h, nom_depth_H, dzInterface, nii, njj, zScale=Z_to_H)
+
+  ! This is calc_h_new_by_dz.
+  nki = min(CS%nk, GV%ke)
+  do concurrent (k=1:CS%nk, j=G%jsc-1:G%jec+1, i=G%isc-1:G%iec+1)
+    if (G%mask2dT(i,j)>0.) then
+      if (k <= nki) then
+        h_new(i,j,k) = max( 0., h(i,j,k) + ( dzInterface(i,j,k) - dzInterface(i,j,k+1) ) )
+      else
+        h_new(i,j,k) = max( 0., dzInterface(i,j,k) - dzInterface(i,j,k+1) )
+      endif
+    else
+      if (k <= nki) then
+        h_new(i,j,k) = h(i,j,k)
+      else
+        h_new(i,j,k) = 0.
+      endif
+    endif
+  enddo
+
+  neg_h = .false.
+  do concurrent (j=G%jsc:G%jec, i=G%isc:G%iec, G%mask2dT(i,j) > 0.) DO_LOCALITY(local(k) reduce(.or.:neg_h))
+    do k=1,GV%ke
+      neg_h = neg_h .or. (h(i,j,k) < 0.0)
+    enddo
+  enddo
+
+  !$omp target exit data map(from: h_new, dzInterface) map(release: h) map(delete: nom_depth_H)
+
+  if (neg_h) call MOM_error(FATAL, "regridding_main: negative thickness encountered.")
+
+end subroutine regridding_main_block
+
+!> Finds the nominal ocean depth in thickness units in the fully non-Boussinesq case, as in regridding_main.
+subroutine nominal_depth_nonBous(G, GV, h, SpV_avg, nom_depth_H)
+  type(ocean_grid_type),                     intent(in)  :: G       !< Ocean grid structure
+  type(verticalGrid_type),                   intent(in)  :: GV      !< Ocean vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)  :: h       !< Layer thicknesses [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)  :: SpV_avg !< Layer specific volumes [R-1 ~> m3 kg-1]
+  real, dimension(SZI_(G),SZJ_(G)),          intent(out) :: nom_depth_H !< The nominal ocean depth at each
+                                                                   !! point in thickness units [H ~> m or kg m-2]
+  ! Local variables
+  real :: tot_h(SZI_(G),SZJ_(G))  !< The total thickness of the water column [H ~> m or kg m-2]
+  real :: tot_dz(SZI_(G),SZJ_(G)) !< The total distance between the top and bottom of the water column [Z ~> m]
+  integer :: i, j, k
+
+  !$omp target enter data map(to: SpV_avg) map(alloc: tot_h, tot_dz)
+  !$omp target update to(SpV_avg)
+
+  do concurrent (j=G%jsc-1:G%jec+1, i=G%isc-1:G%iec+1)
+    tot_h(i,j) = 0.0 ; tot_dz(i,j) = 0.0
+  enddo
+  do concurrent (j=G%jsc-1:G%jec+1) DO_LOCALITY(local(k))
+    do k=1,GV%ke
+      do concurrent (i=G%isc-1:G%iec+1)
+        tot_h(i,j) = tot_h(i,j) + h(i,j,k)
+        tot_dz(i,j) = tot_dz(i,j) + GV%H_to_RZ * SpV_avg(i,j,k) * h(i,j,k)
+      enddo
+    enddo
+  enddo
+  do concurrent (j=G%jsc-1:G%jec+1, i=G%isc-1:G%iec+1)
+    if (tot_dz(i,j) > 0.0) then
+      nom_depth_H(i,j) = max(G%meanSL(i,j) + G%bathyT(i,j), 0.0) * (tot_h(i,j) / tot_dz(i,j))
+    else
+      nom_depth_H(i,j) = 0.0
+    endif
+  enddo
+
+  !$omp target exit data map(release: SpV_avg) map(delete: tot_h, tot_dz)
+
+end subroutine nominal_depth_nonBous
 
 !------------------------------------------------------------------------------
 !> This routine returns flags indicating which pre-remapping state adjustments
@@ -1411,23 +1502,28 @@ subroutine calc_h_new_by_dz(CS, G, GV, h, dzInterface, h_new)
   real, dimension(SZI_(G),SZJ_(G),CS%nk),    intent(inout) :: h_new !< New layer thicknesses in the same
                                                                  !! units as h [H ~> m or kg m-2]
   ! Local variables
-  integer :: i, j, k, nki, nk
+  integer :: i, j, k, nki
 
-  nki = min(CS%nk, GV%ke) ; nk = CS%nk
+  nki = min(CS%nk, GV%ke)
 
-  do concurrent (j=G%jsc-1:G%jec+1, i=G%isc-1:G%iec+1) DO_LOCALITY(local(k))
-    if (G%mask2dT(i,j)>0.) then
-      do k=1,nki
-        h_new(i,j,k) = max( 0., h(i,j,k) + ( dzInterface(i,j,k) - dzInterface(i,j,k+1) ) )
-      enddo
-      do k=nki+1,nk
-        h_new(i,j,k) = max( 0., dzInterface(i,j,k) - dzInterface(i,j,k+1) )
-      enddo
-    else
-      do k=1,nki ; h_new(i,j,k) = h(i,j,k) ; enddo
-      do k=nki+1,nk ; h_new(i,j,k) = 0. ; enddo
-      ! On land points, why are we keeping the original h rather than setting to zero? -AJA
-    endif
+  !$OMP parallel do default(shared)
+  do j = G%jsc-1,G%jec+1
+    do i = G%isc-1,G%iec+1
+      if (G%mask2dT(i,j)>0.) then
+        do k=1,nki
+          h_new(i,j,k) = max( 0., h(i,j,k) + ( dzInterface(i,j,k) - dzInterface(i,j,k+1) ) )
+        enddo
+        if (CS%nk > GV%ke) then
+          do k=nki+1, CS%nk
+            h_new(i,j,k) = max( 0., dzInterface(i,j,k) - dzInterface(i,j,k+1) )
+          enddo
+        endif
+      else
+        h_new(i,j,1:nki) = h(i,j,1:nki)
+        if (CS%nk > GV%ke) h_new(i,j,nki+1:CS%nk) = 0.
+        ! On land points, why are we keeping the original h rather than setting to zero? -AJA
+      endif
+    enddo
   enddo
 
 end subroutine calc_h_new_by_dz
@@ -1802,120 +1898,203 @@ subroutine build_zstar_grid( CS, G, GV, h, nom_depth_H, dzInterface, frac_shelf_
                                                                  !! usually Z_to_H in which case it is in
                                                                  !! units of [H Z-1 ~> nondim or kg m-3]
   ! Local variables
-  real, allocatable :: h_blk(:,:,:) ! A block-sized copy of h [H ~> m or kg m-2]
-  real, allocatable :: zOld(:,:,:)  ! Previous coordinate interface heights [H ~> m or kg m-2]
-  real, allocatable :: zNew(:,:,:)  ! New coordinate interface heights [H ~> m or kg m-2]
-  real, allocatable :: dz_blk(:,:,:) ! A block-sized copy of dzInterface [H ~> m or kg m-2]
-  real, allocatable :: mask_blk(:,:) ! A block-sized copy of the tracer point land mask [nondim]
-  logical, allocatable :: do_col(:,:) ! True for the ocean columns of a block
-  real, allocatable :: nominalDepth(:,:)   ! The nominal depth of each column [H ~> m or kg m-2]
-  real, allocatable :: totalThickness(:,:) ! The total thickness of each column [H ~> m or kg m-2]
-  real, allocatable :: zNew_col(:)  ! A column of new interface heights under ice shelves [H ~> m or kg m-2]
-  real :: z_scale ! The resolved value of zScale [H Z-1 ~> nondim or kg m-3]
-  logical :: ice_shelf, use_filter, use_adjust
-  logical :: bad, bad_roundoff, bad_repeat  ! Error flags from the block routines
-  integer :: i, j, k, nz, nk
-  integer :: is, ie, js, je ! The range of columns that are worked on
-  integer :: nii, njj   ! The block sizes actually used, with 0 resolved to the full range.
-  integer :: isb, ieb   ! I-block bounds of the current block.
-  integer :: jsb, jeb   ! J-block bounds of the current block.
-  integer :: iie, jje   ! Valid block-local end bounds for blocked loops.
-  integer :: ii, jj     ! Block-local 1-based i and j indices.
+  real   :: nominalDepth, minThickness, totalThickness  ! Depths and thicknesses [H ~> m or kg m-2]
+#ifdef __DO_SAFETY_CHECKS__
+  real :: dh    ! The larger of the total column thickness or bathymetric depth [H ~> m or kg m-2]
+#endif
+  real, dimension(SZK_(GV)+1) :: zOld    ! Previous coordinate interface heights [H ~> m or kg m-2]
+  real, dimension(CS%nk+1)    :: zNew    ! New coordinate interface heights [H ~> m or kg m-2]
+  integer :: i, j, k, nz
+  logical :: ice_shelf
 
-  nz = GV%ke ; nk = CS%nk
+  nz = GV%ke
+  minThickness = CS%min_thickness
   ice_shelf = present(frac_shelf_h)
-  z_scale = 1.0 ; if (present(zScale)) z_scale = zScale
-  use_filter = (CS%use_depth_based_time_filter .or. CS%old_grid_weight>0.)
-  use_adjust = CS%use_adjust_interface_motion
 
-  is = G%isc-1 ; ie = G%iec+1 ; js = G%jsc-1 ; je = G%jec+1
-  nii = merge(ie-is+1, CS%niblock, CS%niblock==0)
-  njj = merge(je-js+1, CS%njblock, CS%njblock==0)
+  !$OMP parallel do default(none) shared(G,GV,dzInterface,CS,nz,h,frac_shelf_h, &
+  !$OMP                                  ice_shelf,minThickness,zScale,nom_depth_H) &
+  !$OMP                          private(nominalDepth,totalThickness, &
+#ifdef __DO_SAFETY_CHECKS__
+  !$OMP                                  dh, &
+#endif
+  !$OMP                                  zNew,zOld)
+  do j = G%jsc-1,G%jec+1
+    do i = G%isc-1,G%iec+1
 
-  allocate(h_blk(nii,njj,nz), zOld(nii,njj,nz+1), zNew(nii,njj,nk+1), dz_blk(nii,njj,nk+1))
-  allocate(mask_blk(nii,njj), do_col(nii,njj), nominalDepth(nii,njj), totalThickness(nii,njj))
-  !$omp target enter data map(alloc: h_blk, zOld, zNew, dz_blk, mask_blk, do_col, nominalDepth, totalThickness)
-
-  do jsb=js,je,njj ; do isb=is,ie,nii
-    ieb = min(isb + nii - 1, ie)
-    jeb = min(jsb + njj - 1, je)
-    iie = ieb - isb + 1 ; jje = jeb - jsb + 1
-
-    do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j, k))
-      i = isb + ii - 1 ; j = jsb + jj - 1
-      mask_blk(ii,jj) = G%mask2dT(i,j)
-      do_col(ii,jj) = (G%mask2dT(i,j) > 0.)
-      do K=1,nk+1 ; dz_blk(ii,jj,K) = dzInterface(i,j,K) ; enddo
+      if (G%mask2dT(i,j)==0.) then
+        dzInterface(i,j,:) = 0.
+        cycle
+      endif
 
       ! Local depth (positive downward)
-      nominalDepth(ii,jj) = nom_depth_H(i,j)
+      nominalDepth = nom_depth_H(i,j)
 
       ! Determine water column thickness
-      totalThickness(ii,jj) = 0.0
+      totalThickness = 0.0
       do k = 1,nz
-        h_blk(ii,jj,k) = h(i,j,k)
-        totalThickness(ii,jj) = totalThickness(ii,jj) + h(i,j,k)
+        totalThickness = totalThickness + h(i,j,k)
       enddo
 
-      zOld(ii,jj,nz+1) = - nominalDepth(ii,jj)
+      ! if (GV%Boussinesq) then
+      zOld(nz+1) = - nominalDepth
       do k = nz,1,-1
-        zOld(ii,jj,k) = zOld(ii,jj,k+1) + h(i,j,k)
+        zOld(k) = zOld(k+1) + h(i,j,k)
+      enddo
+      ! else   ! Work downward?
+      ! endif
+
+      if (ice_shelf) then
+        if (frac_shelf_h(i,j) > 0.) then ! under ice shelf
+          call build_zstar_column(CS%zlike_CS, nominalDepth, totalThickness, zNew, &
+                                z_rigid_top=totalThickness-nominalDepth, &
+                                eta_orig=zOld(1), zScale=zScale)
+        else
+          call build_zstar_column(CS%zlike_CS, nominalDepth, totalThickness, &
+                                zNew, zScale=zScale)
+        endif
+      else
+        call build_zstar_column(CS%zlike_CS, nominalDepth, totalThickness, &
+                                zNew, zScale=zScale)
+      endif
+
+      ! Calculate the final change in grid position after blending new and old grids
+      if (CS%use_depth_based_time_filter .or. CS%old_grid_weight>0.) &
+        call filtered_grid_motion(CS, nz, zOld, zNew, dzInterface(i,j,:))
+
+#ifdef __DO_SAFETY_CHECKS__
+      dh = max(nominalDepth,totalThickness)
+      if (abs(zNew(1)-zOld(1)) > (nz-1)*0.5*epsilon(dh)*dh) then
+        write(0,*) 'min_thickness=',CS%min_thickness
+        write(0,*) 'nominalDepth=',nominalDepth,'totalThickness=',totalThickness
+        write(0,*) 'dzInterface(1) = ', dzInterface(i,j,1), epsilon(dh), nz, CS%nk
+        do k=1,min(nz,CS%nk)+1
+          write(0,*) k,zOld(k),zNew(k)
+        enddo
+        do k=min(nz,CS%nk)+2,CS%nk+1
+          write(0,*) k,zOld(nz+1),zNew(k)
+        enddo
+        do k=1,min(nz,CS%nk)
+          write(0,*) k,h(i,j,k),zNew(k)-zNew(k+1),CS%coordinateResolution(k)
+        enddo
+        do k=min(nz,CS%nk)+1,CS%nk
+          write(0,*) k, 0.0, zNew(k)-zNew(k+1), CS%coordinateResolution(k)
+        enddo
+        call MOM_error( FATAL, &
+               'MOM_regridding, build_zstar_grid(): top surface has moved!!!' )
+      endif
+#endif
+
+      if (CS%use_adjust_interface_motion) call adjust_interface_motion( CS, nz, h(i,j,:), dzInterface(i,j,:) )
+
+    enddo
+  enddo
+
+end subroutine build_zstar_grid
+
+!> Builds a z* grid with a minimum layer thickness in blocks of nii by njb columns, as in build_zstar_grid
+!! without an ice shelf.
+subroutine build_zstar_grid_block(CS, G, GV, h, nom_depth_H, dzInterface, nii, njj, zScale)
+  type(regridding_CS),                       intent(in)    :: CS !< Regridding control structure
+  type(ocean_grid_type),                     intent(in)    :: G  !< Ocean grid structure
+  type(verticalGrid_type),                   intent(in)    :: GV !< ocean vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)    :: h  !< Layer thicknesses [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G)),          intent(in)    :: nom_depth_H !< The bathymetric depth of this column
+                                                                 !! relative to mean sea level or another locally
+                                                                 !! valid reference height, converted to thickness
+                                                                 !! units [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),CS%nk+1),  intent(inout) :: dzInterface !< The change in interface depth
+                                                                 !! [H ~> m or kg m-2]
+  integer,                                   intent(in)    :: nii !< The i block size
+  integer,                                   intent(in)    :: njj !< The j block size
+  real,                            optional, intent(in)    :: zScale !< Scaling factor from the target coordinate
+                                                                 !! resolution in Z to desired units for zInterface,
+                                                                 !! usually Z_to_H in which case it is in
+                                                                 !! units of [H Z-1 ~> nondim or kg m-3]
+  ! Local variables
+  real, dimension(nii,njj,SZK_(GV)) :: h_b  ! Layer thicknesses in the block [H ~> m or kg m-2]
+  real, dimension(nii,njj,SZK_(GV)+1) :: zOld ! Previous coordinate interface heights [H ~> m or kg m-2]
+  real, dimension(nii,njj,CS%nk+1) :: zNew  ! New coordinate interface heights [H ~> m or kg m-2]
+  real, dimension(nii,njj,CS%nk+1) :: dz_b  ! The change in interface depth in the block [H ~> m or kg m-2]
+  real, dimension(nii,njj) :: nominalDepth  ! The depths of the columns [H ~> m or kg m-2]
+  real, dimension(nii,njj) :: totalThickness ! The total thicknesses of the columns [H ~> m or kg m-2]
+  logical, dimension(nii,njj) :: do_col     ! True for the ocean columns of the block
+  logical :: bad, bad_roundoff, bad_repeat  ! Error flags from the block routines
+  logical :: filter_motion ! If true, filter the grid motion
+  integer :: i, j, k, nz, nk_new, is, ie, js, je, isb, ieb, jsb, jeb, iie, jje, ii, jj
+
+  nz = GV%ke ; nk_new = CS%nk
+  is = G%isc-1 ; ie = G%iec+1 ; js = G%jsc-1 ; je = G%jec+1
+  filter_motion = CS%use_depth_based_time_filter .or. (CS%old_grid_weight > 0.)
+
+  !$omp target enter data map(alloc: h_b, zOld, zNew, dz_b, nominalDepth, totalThickness, do_col)
+
+  do jsb=js,je,njj ; do isb=is,ie,nii
+    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    iie = ieb - isb + 1 ; jje = jeb - jsb + 1
+
+    do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      do_col(ii,jj) = .not.(G%mask2dT(i,j)==0.)
+      nominalDepth(ii,jj) = nom_depth_H(i,j)
+      totalThickness(ii,jj) = 0.0
+    enddo
+    do concurrent (k=1:nk_new+1, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      if (do_col(ii,jj)) then
+        dz_b(ii,jj,k) = dzInterface(i,j,k)
+      else
+        dzInterface(i,j,k) = 0.
+      endif
+    enddo
+    do concurrent (k=1:nz, jj=1:jje, ii=1:iie, do_col(ii,jj)) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      h_b(ii,jj,k) = h(i,j,k)
+    enddo
+
+    do concurrent (jj=1:jje) DO_LOCALITY(local(k))
+      do k = 1,nz
+        do concurrent (ii=1:iie, do_col(ii,jj))
+          totalThickness(ii,jj) = totalThickness(ii,jj) + h_b(ii,jj,k)
+        enddo
       enddo
     enddo
 
-    if (ice_shelf) then
-#ifdef __NVCOMPILER_OPENMP_GPU
-      call MOM_error(FATAL, "build_zstar_grid: Ice shelves are not supported in GPU builds.")
-#endif
-      ! The rigid top under ice shelves is not supported by build_zstar_block.
-      !$omp target update from(nominalDepth, totalThickness, zOld)
-      allocate(zNew_col(nk+1))
-      do jj=1,jje ; do ii=1,iie
-        i = isb + ii - 1 ; j = jsb + jj - 1
-        if (G%mask2dT(i,j)==0.) cycle
-        if (frac_shelf_h(i,j) > 0.) then ! under ice shelf
-          call build_zstar_column(CS%zlike_CS, nominalDepth(ii,jj), totalThickness(ii,jj), zNew_col, &
-                                z_rigid_top=totalThickness(ii,jj)-nominalDepth(ii,jj), &
-                                eta_orig=zOld(ii,jj,1), zScale=z_scale)
-        else
-          call build_zstar_column(CS%zlike_CS, nominalDepth(ii,jj), totalThickness(ii,jj), &
-                                zNew_col, zScale=z_scale)
-        endif
-        do K=1,nk+1 ; zNew(ii,jj,K) = zNew_col(K) ; enddo
-      enddo ; enddo
-      deallocate(zNew_col)
-      !$omp target update to(zNew)
-    else
-      call build_zstar_block(CS%zlike_CS, nii, njj, iie, jje, do_col, nominalDepth, totalThickness, &
-                             zNew, z_scale)
-    endif
-
-    do concurrent (jj=1:jje, ii=1:iie, mask_blk(ii,jj)==0.) DO_LOCALITY(local(k))
-      do K=1,nk+1 ; dz_blk(ii,jj,K) = 0. ; enddo
+    do concurrent (jj=1:jje, ii=1:iie, do_col(ii,jj))
+      zOld(ii,jj,nz+1) = - nominalDepth(ii,jj)
+    enddo
+    do concurrent (jj=1:jje) DO_LOCALITY(local(k))
+      do k = nz,1,-1
+        do concurrent (ii=1:iie, do_col(ii,jj))
+          zOld(ii,jj,k) = zOld(ii,jj,k+1) + h_b(ii,jj,k)
+        enddo
+      enddo
     enddo
 
-    ! Calculate the final change in grid position after blending new and old grids
-    if (use_filter) then
-      call filtered_grid_motion_block(CS, nii, njj, iie, jje, do_col, nz, zOld, zNew, dz_blk, bad)
+    call build_zstar_block(CS%zlike_CS, nii, njj, iie, jje, do_col, nominalDepth, totalThickness, zNew, &
+                           zScale=zScale)
+
+    if (filter_motion) then
+      call filtered_grid_motion_block(CS, nii, njj, iie, jje, do_col, nz, zOld, zNew, dz_b, bad)
       if (bad) call MOM_error(FATAL, "filtered_grid_motion: z_old and z_new use different sign conventions.")
     endif
-    if (use_adjust) then
-      call adjust_interface_motion_block(CS, nii, njj, iie, jje, do_col, nz, h_blk, dz_blk, bad_roundoff, bad_repeat)
+
+    if (CS%use_adjust_interface_motion) then
+      call adjust_interface_motion_block(CS, nii, njj, iie, jje, do_col, nz, h_b, dz_b, bad_roundoff, bad_repeat)
       if (bad_roundoff) call MOM_error( FATAL, 'MOM_regridding: adjust_interface_motion() - '//&
                                         'implied h<0 is larger than roundoff!')
       if (bad_repeat) call MOM_error( FATAL, 'MOM_regridding: adjust_interface_motion() - '//&
                                       'Repeated adjustment for roundoff h<0 failed!')
     endif
 
-    do concurrent (K=1:nk+1, jj=1:jje, ii=1:iie)
-      dzInterface(isb+ii-1,jsb+jj-1,K) = dz_blk(ii,jj,K)
+    do concurrent (k=1:nk_new+1, jj=1:jje, ii=1:iie, do_col(ii,jj)) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      dzInterface(i,j,k) = dz_b(ii,jj,k)
     enddo
   enddo ; enddo
 
-  !$omp target exit data map(delete: h_blk, zOld, zNew, dz_blk, mask_blk, do_col, nominalDepth, totalThickness)
-  deallocate(h_blk, zOld, zNew, dz_blk, mask_blk, do_col, nominalDepth, totalThickness)
+  !$omp target exit data map(delete: h_b, zOld, zNew, dz_b, nominalDepth, totalThickness, do_col)
 
-end subroutine build_zstar_grid
+end subroutine build_zstar_grid_block
 
 !------------------------------------------------------------------------------
 ! Build sigma grid
@@ -3109,11 +3288,11 @@ subroutine set_regrid_params( CS, boundary_extrapolation, min_thickness, old_gri
                                                     !! the depths specified by the regridding coordinate.
   real,    optional, intent(in) :: adaptDrho0       !< Reference density difference for stratification-dependent
                                                     !! diffusion. [R ~> kg m-3]
-  integer, optional, intent(in) :: niblock          !< The i-direction block size for the z* grid
-                                                    !! generation, or 0 for the full width [nondim]
-  integer, optional, intent(in) :: njblock          !< The j-direction block size for the z* grid
-                                                    !! generation, or 0 for the full width [nondim]
+  integer, optional, intent(in) :: niblock          !< The i block size of the block regridding routines
+  integer, optional, intent(in) :: njblock          !< The j block size of the block regridding routines
 
+  if (present(niblock)) CS%niblock = niblock
+  if (present(njblock)) CS%njblock = njblock
   if (present(interp_scheme)) call set_interp_scheme(CS%interp_CS, interp_scheme)
   if (present(boundary_extrapolation)) call set_interp_extrap(CS%interp_CS, boundary_extrapolation)
   if (present(regrid_answer_date)) call set_interp_answer_date(CS%interp_CS, regrid_answer_date)
@@ -3148,8 +3327,6 @@ subroutine set_regrid_params( CS, boundary_extrapolation, min_thickness, old_gri
     endif
   endif
   if (present(remap_answer_date)) CS%remap_answer_date = remap_answer_date
-  if (present(niblock)) CS%niblock = niblock
-  if (present(njblock)) CS%njblock = njblock
 
   select case (CS%regridding_scheme)
   case (REGRIDDING_ZSTAR)
