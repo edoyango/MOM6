@@ -1257,7 +1257,11 @@ subroutine regridding_main( remapCS, CS, G, GV, US, h, tv, h_new, dzInterface, &
   character(len=128) :: mesg    ! A string for error messages
   integer :: i, j, k
 
-  if (present(PCM_cell)) PCM_cell(:,:,:) = .false.
+  if (present(PCM_cell)) then
+    do concurrent (k=1:GV%ke, j=G%jsd:G%jed, i=G%isd:G%ied)
+      PCM_cell(i,j,k) = .false.
+    enddo
+  endif
 
   Z_to_H = US%Z_to_m * GV%m_to_H  ! Often this is equivalent to GV%Z_to_H.
 
@@ -1431,6 +1435,7 @@ subroutine nominal_depth_nonBous(G, GV, h, SpV_avg, nom_depth_H)
   real :: tot_dz(SZI_(G),SZJ_(G)) !< The total distance between the top and bottom of the water column [Z ~> m]
   integer :: i, j, k
 
+  ! The specific volumes are current on the host.
   !$omp target enter data map(to: SpV_avg) map(alloc: tot_h, tot_dz)
   !$omp target update to(SpV_avg)
 

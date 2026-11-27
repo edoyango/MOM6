@@ -200,8 +200,6 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
 #ifdef __NVCOMPILER_OPENMP_GPU
   integer, parameter :: default_niblock = 0  ! Default i block size for the block calculations
   integer, parameter :: default_njblock = 0  ! Default j block size for the block calculations
-  logical :: split, alt_split, remap_aux, offline, ice_shelf  ! Settings that GPU builds can not use with ALE
-  integer :: nOBC_segments          ! The number of open boundary segments
 #else
   integer, parameter :: default_niblock = 0  ! Default i block size for the block calculations
   integer, parameter :: default_njblock = 1  ! Default j block size for the block calculations
@@ -374,24 +372,6 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
   if (CS%niblock < 0) call MOM_error(FATAL, "ALE_init: ALE_NIBLOCK must be nonnegative.")
   if (CS%njblock < 0) call MOM_error(FATAL, "ALE_init: ALE_NJBLOCK must be nonnegative.")
   call set_regrid_params(CS%regridCS, niblock=CS%niblock, njblock=CS%njblock)
-
-#ifdef __NVCOMPILER_OPENMP_GPU
-  ! These are the other features that the GPU port of the ALE regridding and remapping does not support.
-  call get_param(param_file, mdl, "SPLIT", split, default=.true., do_not_log=.true.)
-  call get_param(param_file, mdl, "SPLIT_RK2B", alt_split, default=.false., do_not_log=.true.)
-  call get_param(param_file, mdl, "REMAP_AUXILIARY_VARS", remap_aux, default=.false., do_not_log=.true.)
-  call get_param(param_file, mdl, "OFFLINE_TRACER_MODE", offline, default=.false., do_not_log=.true.)
-  call get_param(param_file, mdl, "ICE_SHELF", ice_shelf, default=.false., do_not_log=.true.)
-  call get_param(param_file, mdl, "OBC_NUMBER_OF_SEGMENTS", nOBC_segments, default=0, do_not_log=.true.)
-  if (.not.(GV%Boussinesq .or. GV%semi_Boussinesq)) call MOM_error(FATAL, &
-      "ALE_init: GPU builds do not support ALE in non-Boussinesq mode.")
-  if (nOBC_segments > 0) call MOM_error(FATAL, &
-      "ALE_init: GPU builds do not support ALE with open boundary conditions.")
-  if (ice_shelf) call MOM_error(FATAL, "ALE_init: GPU builds do not support ALE with ICE_SHELF.")
-  if (split .and. alt_split .and. remap_aux) call MOM_error(FATAL, &
-      "ALE_init: GPU builds do not support REMAP_AUXILIARY_VARS with SPLIT_RK2B.")
-  if (offline) call MOM_error(FATAL, "ALE_init: GPU builds do not support ALE with OFFLINE_TRACER_MODE.")
-#endif
 
   ! Keep a record of values for subsequent queries
   CS%nk = GV%ke
@@ -608,7 +588,7 @@ subroutine ALE_regrid( G, GV, US, h, h_new, dzRegrid, tv, CS, frac_shelf_h, PCM_
 
   ! Local variables
   logical :: showCallTree
-  integer :: i, j, K, nz
+  integer :: i, j, K
 
   showCallTree = callTree_showQuery()
 
@@ -616,9 +596,7 @@ subroutine ALE_regrid( G, GV, US, h, h_new, dzRegrid, tv, CS, frac_shelf_h, PCM_
 
   ! Build the new grid and store it in h_new. The old grid is retained as h.
   ! Both are needed for the subsequent remapping of variables.
-  ! h, h_new and dzRegrid are on the device, as they are in regridding_main.
-  nz = GV%ke
-  do concurrent (K=1:nz+1, j=G%jsd:G%jed, i=G%isd:G%ied)
+  do concurrent (K=1:GV%ke+1, j=G%jsd:G%jed, i=G%isd:G%ied)
     dzRegrid(i,j,K) = 0.0
   enddo
   call regridding_main( CS%remapCS, CS%regridCS, G, GV, US, h, tv, h_new, dzRegrid, &
@@ -651,7 +629,7 @@ subroutine ALE_offline_inputs(CS, G, GV, US, h, tv, Reg, uhtr, vhtr, Kd, debug, 
   logical,                                      intent(in   ) :: debug !< If true, then turn checksums
   type(ocean_OBC_type),                         pointer       :: OBC   !< Open boundary structure
   ! Local variables
-  integer :: nk, i, j, k, isc, iec, jsc, jec
+  integer :: nk, i, j, k, m, isc, iec, jsc, jec
   real, dimension(SZI_(G), SZJ_(G), SZK_(GV))   :: h_new    ! Layer thicknesses after regridding [H ~> m or kg m-2]
   real, dimension(SZI_(G), SZJ_(G), SZK_(GV)+1) :: dzRegrid ! The change in grid interface positions [H ~> m or kg m-2]
   real, dimension(SZK_(GV)) :: h_src   ! Source grid thicknesses at velocity points [H ~> m or kg m-2]
@@ -667,11 +645,19 @@ subroutine ALE_offline_inputs(CS, G, GV, US, h, tv, Reg, uhtr, vhtr, Kd, debug, 
   ! Build new grid from the Zstar state onto the requested vertical coordinate. The new grid is stored
   ! in h_new. The old grid is h. Both are needed for the subsequent remapping of variables. Convective
   ! adjustment right now is not used because it is unclear what to do with vanished layers
+  ! The state is current on the host, but the ALE routines use the device copies of arrays that are mapped.
+  !$omp target update to(h)
+  do m=1,Reg%ntr
+    !$omp target update to(Reg%Tr(m)%t)
+  enddo
   call regridding_main( CS%remapCS, CS%regridCS, G, GV, US, h, tv, h_new, dzRegrid)
   if (CS%show_call_tree) call callTree_waypoint("new grid generated (ALE_offline_inputs)")
 
   ! Remap all variables from old grid h onto new grid h_new
   call ALE_remap_tracers(CS, G, GV, h, h_new, Reg, debug=CS%show_call_tree)
+  do m=1,Reg%ntr
+    !$omp target update from(Reg%Tr(m)%t)
+  enddo
   if (allocated(tv%SpV_avg)) tv%valid_SpV_halo = -1   ! Record that SpV_avg is no longer valid.
   if (CS%show_call_tree) call callTree_waypoint("state remapped (ALE_inputs)")
 
@@ -744,7 +730,7 @@ subroutine ALE_regrid_accelerated(CS, G, GV, US, h, tv, n_itt, u, v, OBC, Reg, d
                                                     !! routine (and expect diagnostics to work)
 
   ! Local variables
-  integer :: i, j, itt, nz
+  integer :: i, j, itt, m, nz
   type(thermo_var_ptrs) :: tv_local ! local/intermediate temp/salt
   type(group_pass_type) :: pass_T_S_h ! group pass if the coordinate has a stencil
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV))         :: h_loc  ! A working copy of layer thicknesses [H ~> m or kg m-2]
@@ -768,13 +754,6 @@ subroutine ALE_regrid_accelerated(CS, G, GV, US, h, tv, n_itt, u, v, OBC, Reg, d
 
   nz = GV%ke
 
-  ! The regridding and the remapping of the tracers and velocities are done on the device, but
-  ! the iterations remap temperature and salinity on the host.  h, u and v may already be mapped
-  ! by an outer scope, so they are updated explicitly.
-  !$omp target enter data map(alloc: h, u, v)
-  !$omp target enter data map(alloc: h_loc, h_orig, dzInterface, dzIntTotal, h_old_u, h_old_v, h_new_u, h_new_v)
-  !$omp target update to(u, v)
-
   ! initial total interface displacement due to successive regridding
   if (CS%remap_uv_using_old_alg) &
       dzIntTotal(:,:,:) = 0.
@@ -794,6 +773,12 @@ subroutine ALE_regrid_accelerated(CS, G, GV, US, h, tv, n_itt, u, v, OBC, Reg, d
   h_loc(:,:,:) = h(:,:,:)
   h_orig(:,:,:) = h(:,:,:)
 
+  ! The state is current on the host, but the ALE routines use the device copies of arrays that are mapped.
+  !$omp target update to(h, u, v)
+  if (present(Reg)) then ; if (associated(Reg)) then ; do m=1,Reg%ntr
+    !$omp target update to(Reg%Tr(m)%t)
+  enddo ; endif ; endif
+
   ! Apply timescale to regridding (for e.g. filtered_grid_motion)
   if (present(dt)) &
       call ALE_update_regrid_weights(dt, CS)
@@ -808,9 +793,8 @@ subroutine ALE_regrid_accelerated(CS, G, GV, US, h, tv, n_itt, u, v, OBC, Reg, d
     ! Update the layer specific volumes if necessary
     if (allocated(tv_local%SpV_avg)) call calc_derived_thermo(tv_local, h, G, GV, US, halo=1)
 
-    !$omp target update to(h_loc, h, dzInterface)
     call regridding_main(CS%remapCS, CS%regridCS, G, GV, US, h_loc, tv_local, h, dzInterface)
-    !$omp target update from(h, dzInterface)
+    !$omp target update from(h)
     if (CS%remap_uv_using_old_alg) &
         dzIntTotal(:,:,:) = dzIntTotal(:,:,:) + dzInterface(:,:,:)
 
@@ -827,8 +811,10 @@ subroutine ALE_regrid_accelerated(CS, G, GV, US, h, tv, n_itt, u, v, OBC, Reg, d
   enddo
 
   ! remap all state variables (including those that weren't needed for regridding)
-  !$omp target update to(h_orig, h, dzIntTotal)
   call ALE_remap_tracers(CS, G, GV, h_orig, h, Reg)
+  if (present(Reg)) then ; if (associated(Reg)) then ; do m=1,Reg%ntr
+    !$omp target update from(Reg%Tr(m)%t)
+  enddo ; endif ; endif
 
   call ALE_remap_set_h_vel(CS, G, GV, h_orig, h_old_u, h_old_v, OBC)
   if (CS%remap_uv_using_old_alg) then
@@ -839,8 +825,6 @@ subroutine ALE_regrid_accelerated(CS, G, GV, US, h, tv, n_itt, u, v, OBC, Reg, d
 
   call ALE_remap_velocities(CS, G, GV, h_old_u, h_old_v, h_new_u, h_new_v, u, v)
   !$omp target update from(u, v)
-  !$omp target exit data map(delete: h_loc, h_orig, dzInterface, dzIntTotal, h_old_u, h_old_v, h_new_u, h_new_v)
-  !$omp target exit data map(release: h, u, v)
 
   ! save total dzregrid for diags if needed?
   if (present(dzRegrid)) dzRegrid(:,:,:) = dzIntTotal(:,:,:)
@@ -852,8 +836,7 @@ end subroutine ALE_regrid_accelerated
 !> This routine takes care of remapping all tracer variables between the old and the
 !! new grids. This routine is called during initialization of the model at time=0, to
 !! remap initial conditions to the model grid.  It is also called during a
-!! time step to update the state.  h_old and h_new must be current on the device, while
-!! the tracers are host-owned and are current on the host on return.
+!! time step to update the state.
 subroutine ALE_remap_tracers(CS, G, GV, h_old, h_new, Reg, debug, dt, PCM_cell)
   type(ALE_CS),                              intent(in)    :: CS           !< ALE control structure
   type(ocean_grid_type),                     intent(in)    :: G            !< Ocean grid structure
@@ -994,15 +977,13 @@ subroutine ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, P
   !$omp target enter data map(alloc: h0_b, h1_b, u0_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, &
   !$omp                              h_sub_b, u_sub_b, uh_sub_b, isrc_start_b, isrc_end_b, isrc_max_b, &
   !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_col, PCM_b, work_conc, work_cont)
-  ! The grids and tracers are current on the host.
+  ! Arrays that are already on the device are used there, while the others are copied.
   !$omp target enter data map(to: h_old, h_new)
   if (present(PCM_cell)) then
     !$omp target enter data map(to: PCM_cell)
-    !$omp target update to(PCM_cell)
   endif
   do m=1,ntr
     !$omp target enter data map(to: Reg%Tr(m)%t)
-    !$omp target update to(Reg%Tr(m)%t)
   enddo
 
   if (nconc > 0) then ; do concurrent (n=1:nconc, k=1:nz, j=G%jsd:G%jed, i=G%isd:G%ied)
@@ -1074,8 +1055,7 @@ subroutine ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, P
   enddo ; enddo
 
   do m=1,ntr
-    !$omp target update from(Reg%Tr(m)%t)
-    !$omp target exit data map(release: Reg%Tr(m)%t)
+    !$omp target exit data map(from: Reg%Tr(m)%t)
   enddo
   if (present(PCM_cell)) then
     !$omp target exit data map(release: PCM_cell)
