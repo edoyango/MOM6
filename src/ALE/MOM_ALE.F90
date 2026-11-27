@@ -1,6 +1,7 @@
 ! This file is part of MOM6, the Modular Ocean Model version 6.
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
+#include "do_concurrent_compat.h"
 
 !> This module contains the main regridding routines.
 !!
@@ -40,11 +41,12 @@ use MOM_regridding,       only : getCoordinateUnits, getCoordinateShortName
 use MOM_regridding,       only : getStaticThickness, regridding_block_supported
 use MOM_remapping,        only : initialize_remapping, end_remapping, remapping_block_supported
 use MOM_remapping,        only : remapping_core_h, remapping_core_w, remapping_core_h_columns
+use MOM_remapping,        only : remapping_core_h_block, intersect_src_tgt_grids_block
 use MOM_remapping,        only : remappingSchemesDoc, remappingDefaultScheme
 use MOM_remapping,        only : interpolate_column, reintegrate_column
 use MOM_remapping,        only : remapping_CS, dzFromH1H2, remapping_set_param
 use MOM_string_functions, only : uppercase, extractWord, extract_integer
-use MOM_tracer_registry,  only : tracer_registry_type, tracer_type, MOM_tracer_chkinv
+use MOM_tracer_registry,  only : tracer_registry_type, MOM_tracer_chkinv
 use MOM_unit_scaling,     only : unit_scale_type
 use MOM_variables,        only : ocean_grid_type, thermo_var_ptrs
 use MOM_verticalGrid,     only : get_thickness_units, verticalGrid_type
@@ -59,7 +61,6 @@ use Recon1d_PLM_WLS,      only : PLM_WLS
 
 implicit none ; private
 #include <MOM_memory.h>
-#include "do_concurrent_compat.h"
 
 
 !> ALE control structure
@@ -422,8 +423,6 @@ subroutine ALE_check_GPU_support(CS)
 
   if (.not.regridding_block_supported(CS%regridCS, reason)) call MOM_error(FATAL, &
     "MOM_ALE, ALE_check_GPU_support: GPU builds cannot regrid with these settings: "//trim(reason))
-  if (.not.remapping_block_supported(CS%remapCS, reason)) call MOM_error(FATAL, &
-    "MOM_ALE, ALE_check_GPU_support: GPU builds cannot remap tracers with these settings: "//trim(reason))
   if (.not.remapping_block_supported(CS%vel_remapCS, reason)) call MOM_error(FATAL, &
     "MOM_ALE, ALE_check_GPU_support: GPU builds cannot remap velocities with these settings: "//trim(reason))
 #endif
@@ -885,17 +884,13 @@ subroutine ALE_remap_tracers(CS, G, GV, h_old, h_new, Reg, debug, dt, PCM_cell)
                                    optional, intent(in)    :: PCM_cell !< Use PCM remapping in cells where true
 
   ! Local variables
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)) :: work_conc ! The rate of change of concentrations [Conc T-1 ~> Conc s-1]
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)) :: work_cont ! The rate of change of cell-integrated tracer
                                                        ! content [Conc H T-1 ~> Conc m s-1 or Conc kg m-2 s-1] or
                                                        ! cell thickness [H T-1 ~> m s-1 or kg m-2 s-1]
-  real, dimension(SZI_(G),SZJ_(G))          :: work_2d ! The rate of change of column-integrated tracer
-                                                       ! content [Conc H T-1 ~> Conc m s-1 or Conc kg m-2 s-1]
   real :: Idt           ! The inverse of the timestep [T-1 ~> s-1]
-  logical :: use_PCM    ! If true, PCM remapping is used in some cells
-  logical :: do_conc, do_cont ! If true, find the tendencies of concentration and content
   logical :: show_call_tree
-  integer :: i, j, k, m, nz, ntr
+  integer :: nii, njj   ! The i and j block sizes
+  integer :: i, j, k, nz, ntr
 
   show_call_tree = .false.
   if (present(debug)) show_call_tree = debug
@@ -906,62 +901,17 @@ subroutine ALE_remap_tracers(CS, G, GV, h_old, h_new, Reg, debug, dt, PCM_cell)
 
   ntr = 0 ; if (associated(Reg)) ntr = Reg%ntr
 
-  !$omp target enter data map(alloc: work_conc, work_cont, work_2d)
-
-  Idt = 0.0
   if (present(dt)) then
     Idt = 1.0/dt
-    do concurrent (k=1:nz, j=G%jsd:G%jed, i=G%isd:G%ied)
-      work_conc(i,j,k) = 0.0
-      work_cont(i,j,k) = 0.0
-    enddo
+    work_cont(:,:,:) = 0.0
   endif
-
-  ! PCM_cell is only set to true by some coordinates.
-  use_PCM = .false.
-  if (present(PCM_cell)) use_PCM = any(PCM_cell(G%isc:G%iec,G%jsc:G%jec,:))
 
   ! Remap all registered tracers, including temperature and salinity.
   if (ntr>0) then
     if (show_call_tree) call callTree_waypoint("remapping tracers (ALE_remap_tracers)")
-    do m=1,ntr ! For each tracer
-      do_conc = .false. ; do_cont = .false.
-      if (present(dt)) then
-        do_conc = (Reg%Tr(m)%id_remap_conc > 0)
-        do_cont = (Reg%Tr(m)%id_remap_cont > 0 .or. Reg%Tr(m)%id_remap_cont_2d > 0)
-      endif
-      if (use_PCM) then
-        call remap_tracer_field(CS, G, GV, h_old, h_new, Reg%Tr(m)%t, Reg%Tr(m)%conc_underflow, &
-                                do_conc, do_cont, Idt, work_conc, work_cont, PCM_cell)
-      else
-        call remap_tracer_field(CS, G, GV, h_old, h_new, Reg%Tr(m)%t, Reg%Tr(m)%conc_underflow, &
-                                do_conc, do_cont, Idt, work_conc, work_cont)
-      endif
-
-      ! tendency diagnostics.
-      if (present(dt)) then
-        if (Reg%Tr(m)%id_remap_conc > 0) then
-          !$omp target update from(work_conc)
-          call post_data(Reg%Tr(m)%id_remap_conc, work_conc, CS%diag)
-        endif
-        if (Reg%Tr(m)%id_remap_cont > 0) then
-          !$omp target update from(work_cont)
-          call post_data(Reg%Tr(m)%id_remap_cont, work_cont, CS%diag)
-        endif
-
-        if (Reg%Tr(m)%id_remap_cont_2d > 0) then
-          do concurrent (j=G%jsc:G%jec, i=G%isc:G%iec) DO_LOCALITY(local(k))
-            work_2d(i,j) = 0.0
-            do k = 1,nz
-              work_2d(i,j) = work_2d(i,j) + work_cont(i,j,k)
-            enddo
-          enddo
-          !$omp target update from(work_2d)
-          call post_data(Reg%Tr(m)%id_remap_cont_2d, work_2d, CS%diag)
-        endif
-      endif
-    enddo ! m=1,ntr
-
+    nii = CS%niblock ; if (nii == 0) nii = G%iec - G%isc + 1
+    njj = CS%njblock ; if (njj == 0) njj = G%jec - G%jsc + 1
+    call ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, PCM_cell)
   endif  ! endif for ntr > 0
 
 
@@ -970,136 +920,283 @@ subroutine ALE_remap_tracers(CS, G, GV, h_old, h_new, Reg, debug, dt, PCM_cell)
     call post_data(CS%id_vert_remap_h, h_old, CS%diag)
   endif
   if ((CS%id_vert_remap_h_tendency > 0) .and. present(dt)) then
-    do concurrent (k=1:nz, j=G%jsc:G%jec, i=G%isc:G%iec)
+    !$omp target update from(h_old, h_new)
+    do k = 1, nz ; do j = G%jsc,G%jec ; do i = G%isc,G%iec
       work_cont(i,j,k) = (h_new(i,j,k) - h_old(i,j,k))*Idt
-    enddo
-    !$omp target update from(work_cont)
+    enddo ; enddo ; enddo
     call post_data(CS%id_vert_remap_h_tendency, work_cont, CS%diag)
   endif
-
-  !$omp target exit data map(delete: work_conc, work_cont, work_2d)
 
   if (show_call_tree) call callTree_leave("ALE_remap_tracers(), MOM_ALE.F90")
 
 end subroutine ALE_remap_tracers
 
-!> Remaps one tracer concentration field between the old and the new grids in blocks of
-!! columns, and finds the tendencies for the remapping diagnostics.  h_old, h_new, work_conc
-!! and work_cont must be on the device, while tr is host-owned and is current on the host on return.
-!! This is the body of the tracer loop in ALE_remap_tracers.  It is a separate routine so that each
-!! tracer's concentrations (Reg%Tr(m)%t, a pointer) arrive as a non-pointer array that the kernels
-!! here can use.
-subroutine remap_tracer_field(CS, G, GV, h_old, h_new, tr, conc_underflow, do_conc, do_cont, Idt, &
-                              work_conc, work_cont, PCM_cell)
-  type(ALE_CS),                              intent(in)    :: CS     !< ALE control structure
-  type(ocean_grid_type),                     intent(in)    :: G      !< Ocean grid structure
-  type(verticalGrid_type),                   intent(in)    :: GV     !< Ocean vertical grid structure
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)    :: h_old  !< Thickness of source grid
-                                                                     !! [H ~> m or kg m-2]
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)    :: h_new  !< Thickness of destination grid
-                                                                     !! [H ~> m or kg m-2]
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(inout) :: tr     !< The tracer concentrations [Conc]
-  real,                                      intent(in)    :: conc_underflow !< Concentrations smaller than
-                                                                     !! this are set to 0 [Conc]
-  logical,                                   intent(in)    :: do_conc !< If true, find work_conc
-  logical,                                   intent(in)    :: do_cont !< If true, find work_cont
-  real,                                      intent(in)    :: Idt    !< The inverse of the timestep [T-1 ~> s-1]
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(inout) :: work_conc !< The rate of change of
-                                                                     !! concentrations [Conc T-1 ~> Conc s-1]
-  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(inout) :: work_cont !< The rate of change of
-                                                                     !! cell-integrated tracer content
-                                                                     !! [Conc H T-1 ~> Conc m s-1 or Conc kg m-2 s-1]
+!> Remaps all the registered tracers from h_old to h_new with the block remapping routines, working
+!! on blocks of nii by njj columns.
+subroutine ALE_remap_tracers_block(CS, G, GV, h_old, h_new, Reg, nii, njj, dt, PCM_cell)
+  type(ALE_CS),                              intent(in) :: CS    !< ALE control structure
+  type(ocean_grid_type),                     intent(in) :: G     !< Ocean grid structure
+  type(verticalGrid_type),                   intent(in) :: GV    !< Ocean vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in) :: h_old !< Thickness of source grid
+                                                                 !! [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in) :: h_new !< Thickness of destination grid
+                                                                 !! [H ~> m or kg m-2]
+  type(tracer_registry_type),                pointer    :: Reg   !< Tracer registry structure
+  integer,                                   intent(in) :: nii   !< The i block size
+  integer,                                   intent(in) :: njj   !< The j block size
+  real,                            optional, intent(in) :: dt    !< time step for diagnostics [T ~> s]
   logical, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
-                                   optional, intent(in)    :: PCM_cell !< Use PCM remapping in cells where true
+                                   optional, intent(in) :: PCM_cell !< Use PCM remapping in cells where true
+
   ! Local variables
-  real, allocatable :: h1(:,:,:)        ! Block-sized source grid layer thicknesses [H ~> m or kg m-2]
-  real, allocatable :: h2(:,:,:)        ! Block-sized target grid layer thicknesses [H ~> m or kg m-2]
-  real, allocatable :: tr_src(:,:,:)    ! Block-sized tracer concentrations on the source grid [Conc]
-  real, allocatable :: tr_column(:,:,:) ! Block-sized updated tracer concentrations [Conc]
-  logical, allocatable :: PCM(:,:,:)    ! Block-sized copy of PCM_cell
-  logical, allocatable :: active(:,:)   ! True for the ocean columns of a block
-  integer :: i, j, k, nz
-  integer :: nii, njj   ! The block sizes actually used, with 0 resolved to the full domain.
-  integer :: isb, ieb   ! I-block bounds of the current block.
-  integer :: jsb, jeb   ! J-block bounds of the current block.
-  integer :: iie, jje   ! Valid block-local end bounds for blocked loops.
-  integer :: ii, jj     ! Block-local 1-based i and j indices.
+  real, dimension(nii,njj,SZK_(GV)) :: &
+    h0_b, &       ! Source grid thicknesses in the block [H ~> m or kg m-2]
+    h1_b, &       ! Target grid thicknesses in the block [H ~> m or kg m-2]
+    u0_b, &       ! Tracer concentrations on the source grid in the block [CU ~> Conc]
+    u1_b, &       ! Tracer concentrations on the target grid in the block [CU ~> Conc]
+    h0_eff_b, &   ! Effective thicknesses of the source cells [H ~> m or kg m-2]
+    slp_b, &      ! Work array for the PLM slopes [CU ~> Conc]
+    mslp_b        ! Work array for the monotonized PLM slopes [CU ~> Conc]
+  real, dimension(nii,njj,SZK_(GV),2) :: &
+    ppoly_E_b, &  ! Edge values of the reconstructions [CU ~> Conc]
+    ppoly_coefs_b ! Coefficients of the reconstructions [CU ~> Conc]
+  real, dimension(nii,njj,2*SZK_(GV)+1) :: &
+    h_sub_b, &    ! Sub-cell thicknesses [H ~> m or kg m-2]
+    u_sub_b, &    ! Sub-cell concentrations [CU ~> Conc]
+    uh_sub_b      ! Sub-cell integrals [CU H ~> Conc m or Conc kg m-2]
+  integer, dimension(nii,njj,SZK_(GV)) :: &
+    isrc_start_b, isrc_end_b, isrc_max_b, & ! First, last and thickest sub-cells of each source cell
+    itgt_start_b, itgt_end_b                ! First and last sub-cells of each target cell
+  integer, dimension(nii,njj,2*SZK_(GV)+1) :: isub_src_b ! Source cell of each sub-cell
+  logical, dimension(nii,njj) :: do_col  ! True for the ocean columns of the block
+  logical, dimension(nii,njj,SZK_(GV)) :: PCM_b ! If true, use PCM remapping in a cell
+  real, allocatable :: work_conc(:,:,:,:) ! The rate of change of concentrations [Conc T-1 ~> Conc s-1]
+  real, allocatable :: work_cont(:,:,:,:) ! The rate of change of cell-integrated tracer
+                                          ! content [Conc H T-1 ~> Conc m s-1 or Conc kg m-2 s-1]
+  real, dimension(SZI_(G),SZJ_(G)) :: work_2d ! The rate of change of column-integrated tracer
+                                              ! content [Conc H T-1 ~> Conc m s-1 or Conc kg m-2 s-1]
+  integer, allocatable :: iconc(:), icont(:) ! The index of each tracer in work_conc and work_cont, or 0
+  real :: Idt     ! The inverse of the timestep [T-1 ~> s-1]
+  logical :: bad  ! True if the grid intersection failed
+  logical :: host_remap ! If true, remap each column on the host with remapping_core_h
+  integer :: nconc, ncont ! The numbers of tracers with concentration and content tendency diagnostics
+  integer :: i, j, k, m, n, nz, ntr, is, ie, js, je
+  integer :: isb, ieb, jsb, jeb, iie, jje, ii, jj
 
-  nz = GV%ke
-  nii = merge(G%iec-G%isc+1, CS%niblock, CS%niblock==0)
-  njj = merge(G%jec-G%jsc+1, CS%njblock, CS%njblock==0)
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec ; nz = GV%ke
+  ntr = Reg%ntr
+  ! Settings that the block remapping routines do not support use the column remapping on the host.
+  host_remap = .not.remapping_block_supported(CS%remapCS)
 
-  allocate(h1(nii,njj,nz), h2(nii,njj,nz), tr_src(nii,njj,nz), tr_column(nii,njj,nz), active(nii,njj))
-  if (present(PCM_cell)) allocate(PCM(nii,njj,nz))
-  !$omp target enter data map(alloc: h1, h2, tr_src, tr_column, active)
-  ! The tracer may already be mapped by an outer scope, so it is updated explicitly.
-  !$omp target enter data map(alloc: tr)
-  !$omp target update to(tr)
+  Idt = 0.0 ; if (present(dt)) Idt = 1.0/dt
+  allocate(iconc(ntr), icont(ntr))
+  nconc = 0 ; ncont = 0
+  do m=1,ntr
+    iconc(m) = 0 ; icont(m) = 0
+    if (present(dt)) then
+      if (Reg%Tr(m)%id_remap_conc > 0) then
+        nconc = nconc + 1 ; iconc(m) = nconc
+      endif
+      if (Reg%Tr(m)%id_remap_cont > 0 .or. Reg%Tr(m)%id_remap_cont_2d > 0) then
+        ncont = ncont + 1 ; icont(m) = ncont
+      endif
+    endif
+  enddo
+  ! The work arrays always have a slot, so that they can be passed to finish_tracer_block.
+  allocate(work_conc(SZI_(G),SZJ_(G),SZK_(GV),max(nconc,1)))
+  allocate(work_cont(SZI_(G),SZJ_(G),SZK_(GV),max(ncont,1)))
 
-  do jsb=G%jsc,G%jec,njj ; do isb=G%isc,G%iec,nii
-    ieb = min(isb + nii - 1, G%iec)
-    jeb = min(jsb + njj - 1, G%jec)
+  !$omp target enter data map(alloc: h0_b, h1_b, u0_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, &
+  !$omp                              h_sub_b, u_sub_b, uh_sub_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+  !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_col, PCM_b, work_conc, work_cont)
+  ! The grids and tracers are current on the host.
+  !$omp target enter data map(to: h_old, h_new)
+  if (present(PCM_cell)) then
+    !$omp target enter data map(to: PCM_cell)
+    !$omp target update to(PCM_cell)
+  endif
+  do m=1,ntr
+    !$omp target enter data map(to: Reg%Tr(m)%t)
+    !$omp target update to(Reg%Tr(m)%t)
+  enddo
+
+  if (nconc > 0) then ; do concurrent (n=1:nconc, k=1:nz, j=G%jsd:G%jed, i=G%isd:G%ied)
+    work_conc(i,j,k,n) = 0.0
+  enddo ; endif
+  if (ncont > 0) then ; do concurrent (n=1:ncont, k=1:nz, j=G%jsd:G%jed, i=G%isd:G%ied)
+    work_cont(i,j,k,n) = 0.0
+  enddo ; endif
+
+  do jsb=js,je,njj ; do isb=is,ie,nii
+    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
     iie = ieb - isb + 1 ; jje = jeb - jsb + 1
 
-    ! Build the start and final grids.  Land columns are not remapped.
-    do concurrent (jj=1:jje, ii=1:iie)
-      active(ii,jj) = (G%mask2dT(isb+ii-1,jsb+jj-1) > 0.)
+    ! Build the start and final grids
+    do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      do_col(ii,jj) = (G%mask2dT(i,j) > 0.)
     enddo
     do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
       i = isb + ii - 1 ; j = jsb + jj - 1
-      if (G%mask2dT(i,j)>0.) then
-        h1(ii,jj,k) = h_old(i,j,k)
-        h2(ii,jj,k) = h_new(i,j,k)
-        tr_src(ii,jj,k) = tr(i,j,k)
-      else
-        h1(ii,jj,k) = 0.0 ; h2(ii,jj,k) = 0.0 ; tr_src(ii,jj,k) = 0.0
-      endif
+      h0_b(ii,jj,k) = h_old(i,j,k)
+      h1_b(ii,jj,k) = h_new(i,j,k)
     enddo
-
     if (present(PCM_cell)) then
-      do k=1,nz ; do jj=1,jje ; do ii=1,iie
-        PCM(ii,jj,k) = PCM_cell(isb+ii-1,jsb+jj-1,k)
-      enddo ; enddo ; enddo
-      call remapping_core_h_columns(CS%remapCS, nz, nz, nii, njj, iie, jje, active, h1, tr_src, h2, tr_column, &
-                                    PCM_cell=PCM)
-    else
-      call remapping_core_h_columns(CS%remapCS, nz, nz, nii, njj, iie, jje, active, h1, tr_src, h2, tr_column)
+      do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+        i = isb + ii - 1 ; j = jsb + jj - 1
+        PCM_b(ii,jj,k) = PCM_cell(i,j,k)
+      enddo
     endif
 
-    do concurrent (jj=1:jje, ii=1:iie, G%mask2dT(isb+ii-1,jsb+jj-1)>0.) DO_LOCALITY(local(i, j, k))
-      i = isb + ii - 1 ; j = jsb + jj - 1
+    if (host_remap) then
+      !$omp target update from(do_col, h0_b, h1_b)
+      !$omp target update from(PCM_b) if(present(PCM_cell))
+    else
+      call intersect_src_tgt_grids_block(nii, njj, iie, jje, do_col, nz, h0_b, nz, h1_b, h_sub_b, h0_eff_b, &
+                                         isrc_start_b, isrc_end_b, isrc_max_b, itgt_start_b, itgt_end_b, &
+                                         isub_src_b, bad)
+      if (bad) call MOM_error(FATAL, "MOM_ALE, ALE_remap_tracers: intersect_src_tgt_grids: THIS SHOULD NEVER HAPPEN!")
+    endif
 
-      ! Possibly underflow any very tiny tracer concentrations to 0.  Note that this is not conservative!
-      if (conc_underflow > 0.0) then ; do k=1,nz
-        if (abs(tr_column(ii,jj,k)) < conc_underflow) tr_column(ii,jj,k) = 0.0
-      enddo ; endif
-
-      ! Intermediate steps for tendency of tracer concentration and tracer content.
-      if (do_conc) then
-        do k=1,nz
-          work_conc(i,j,k) = (tr_column(ii,jj,k) - tr(i,j,k)) * Idt
-        enddo
+    do m=1,ntr ! For each tracer
+      call gather_tracer_block(G, GV, isb, jsb, nii, njj, iie, jje, Reg%Tr(m)%t, u0_b)
+      if (host_remap) then
+        !$omp target update from(u0_b)
+        do jj=1,jje ; do ii=1,iie ; if (do_col(ii,jj)) then
+          if (present(PCM_cell)) then
+            call remapping_core_h(CS%remapCS, nz, h0_b(ii,jj,:), u0_b(ii,jj,:), nz, h1_b(ii,jj,:), u1_b(ii,jj,:), &
+                                  PCM_cell=PCM_b(ii,jj,:))
+          else
+            call remapping_core_h(CS%remapCS, nz, h0_b(ii,jj,:), u0_b(ii,jj,:), nz, h1_b(ii,jj,:), u1_b(ii,jj,:))
+          endif
+        endif ; enddo ; enddo
+        !$omp target update to(u1_b)
+      elseif (present(PCM_cell)) then
+        call remapping_core_h_block(CS%remapCS, nii, njj, iie, jje, do_col, nz, h0_b, u0_b, nz, h1_b, u1_b, &
+                                    h_sub_b, h0_eff_b, isrc_start_b, isrc_end_b, isrc_max_b, itgt_start_b, &
+                                    itgt_end_b, isub_src_b, ppoly_E_b, ppoly_coefs_b, slp_b, mslp_b, &
+                                    u_sub_b, uh_sub_b, PCM_cell=PCM_b)
+      else
+        call remapping_core_h_block(CS%remapCS, nii, njj, iie, jje, do_col, nz, h0_b, u0_b, nz, h1_b, u1_b, &
+                                    h_sub_b, h0_eff_b, isrc_start_b, isrc_end_b, isrc_max_b, itgt_start_b, &
+                                    itgt_end_b, isub_src_b, ppoly_E_b, ppoly_coefs_b, slp_b, mslp_b, &
+                                    u_sub_b, uh_sub_b)
       endif
-      if (do_cont) then
-        do k=1,nz
-          work_cont(i,j,k) = (tr_column(ii,jj,k)*h2(ii,jj,k) - tr(i,j,k)*h1(ii,jj,k)) * Idt
-        enddo
-      endif
-
-      ! update tracer concentration
-      do k=1,nz
-        tr(i,j,k) = tr_column(ii,jj,k)
-      enddo
+      call finish_tracer_block(G, GV, isb, jsb, nii, njj, iie, jje, do_col, h0_b, h1_b, u0_b, u1_b, &
+                               Reg%Tr(m)%conc_underflow, Idt, (iconc(m) > 0), (icont(m) > 0), Reg%Tr(m)%t, &
+                               work_conc(:,:,:,max(iconc(m),1)), work_cont(:,:,:,max(icont(m),1)))
     enddo
   enddo ; enddo
 
-  !$omp target update from(tr)
-  !$omp target exit data map(release: tr)
-  !$omp target exit data map(delete: h1, h2, tr_src, tr_column, active)
-  deallocate(h1, h2, tr_src, tr_column, active)
-  if (present(PCM_cell)) deallocate(PCM)
+  do m=1,ntr
+    !$omp target update from(Reg%Tr(m)%t)
+    !$omp target exit data map(release: Reg%Tr(m)%t)
+  enddo
+  if (present(PCM_cell)) then
+    !$omp target exit data map(release: PCM_cell)
+  endif
+  !$omp target exit data map(release: h_old, h_new)
 
-end subroutine remap_tracer_field
+  ! tendency diagnostics.
+  do m=1,ntr
+    if (iconc(m) > 0) then
+      !$omp target update from(work_conc(:,:,:,iconc(m)))
+      call post_data(Reg%Tr(m)%id_remap_conc, work_conc(:,:,:,iconc(m)), CS%diag)
+    endif
+    if (icont(m) > 0) then
+      !$omp target update from(work_cont(:,:,:,icont(m)))
+      if (Reg%Tr(m)%id_remap_cont > 0) then
+        call post_data(Reg%Tr(m)%id_remap_cont, work_cont(:,:,:,icont(m)), CS%diag)
+      endif
+      if (Reg%Tr(m)%id_remap_cont_2d > 0) then
+        do j = G%jsc,G%jec ; do i = G%isc,G%iec
+          work_2d(i,j) = 0.0
+          do k = 1,GV%ke
+            work_2d(i,j) = work_2d(i,j) + work_cont(i,j,k,icont(m))
+          enddo
+        enddo ; enddo
+        call post_data(Reg%Tr(m)%id_remap_cont_2d, work_2d, CS%diag)
+      endif
+    endif
+  enddo
+
+  !$omp target exit data map(delete: h0_b, h1_b, u0_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, &
+  !$omp                              h_sub_b, u_sub_b, uh_sub_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+  !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_col, PCM_b, work_conc, work_cont)
+  deallocate(work_conc, work_cont, iconc, icont)
+
+end subroutine ALE_remap_tracers_block
+
+!> Copies the columns of a block of a tracer into a block array.
+subroutine gather_tracer_block(G, GV, isb, jsb, nii, njj, iie, jje, tr, tr_b)
+  type(ocean_grid_type),   intent(in) :: G   !< Ocean grid structure
+  type(verticalGrid_type), intent(in) :: GV  !< Ocean vertical grid structure
+  integer,                 intent(in) :: isb !< The starting i index of the block
+  integer,                 intent(in) :: jsb !< The starting j index of the block
+  integer,                 intent(in) :: nii !< The i block size
+  integer,                 intent(in) :: njj !< The j block size
+  integer,                 intent(in) :: iie !< The number of columns of this block in the i direction
+  integer,                 intent(in) :: jje !< The number of columns of this block in the j direction
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in)    :: tr   !< A tracer concentration [CU ~> Conc]
+  real, dimension(nii,njj,SZK_(GV)),         intent(inout) :: tr_b !< The tracer in the block [CU ~> Conc]
+  ! Local variables
+  integer :: i, j, k, ii, jj
+
+  do concurrent (k=1:GV%ke, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+    i = isb + ii - 1 ; j = jsb + jj - 1
+    tr_b(ii,jj,k) = tr(i,j,k)
+  enddo
+
+end subroutine gather_tracer_block
+
+!> Underflows tiny concentrations, stores the tendency diagnostics and copies the remapped concentrations
+!! of a block of columns back into a tracer.
+subroutine finish_tracer_block(G, GV, isb, jsb, nii, njj, iie, jje, do_col, h0_b, h1_b, u0_b, u1_b, &
+                               conc_underflow, Idt, do_conc, do_cont, tr, work_conc, work_cont)
+  type(ocean_grid_type),   intent(in) :: G   !< Ocean grid structure
+  type(verticalGrid_type), intent(in) :: GV  !< Ocean vertical grid structure
+  integer,                 intent(in) :: isb !< The starting i index of the block
+  integer,                 intent(in) :: jsb !< The starting j index of the block
+  integer,                 intent(in) :: nii !< The i block size
+  integer,                 intent(in) :: njj !< The j block size
+  integer,                 intent(in) :: iie !< The number of columns of this block in the i direction
+  integer,                 intent(in) :: jje !< The number of columns of this block in the j direction
+  logical, dimension(nii,njj),       intent(in)    :: do_col !< True for the ocean columns of the block
+  real, dimension(nii,njj,SZK_(GV)), intent(in)    :: h0_b   !< Source grid thicknesses [H ~> m or kg m-2]
+  real, dimension(nii,njj,SZK_(GV)), intent(in)    :: h1_b   !< Target grid thicknesses [H ~> m or kg m-2]
+  real, dimension(nii,njj,SZK_(GV)), intent(in)    :: u0_b   !< Concentrations on the source grid [CU ~> Conc]
+  real, dimension(nii,njj,SZK_(GV)), intent(inout) :: u1_b   !< Concentrations on the target grid [CU ~> Conc]
+  real,                    intent(in) :: conc_underflow !< The magnitude below which concentrations
+                                                        !! are set to 0 [CU ~> Conc]
+  real,                    intent(in) :: Idt     !< The inverse of the timestep [T-1 ~> s-1]
+  logical,                 intent(in) :: do_conc !< If true, store the concentration tendency
+  logical,                 intent(in) :: do_cont !< If true, store the content tendency
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(inout) :: tr !< A tracer concentration [CU ~> Conc]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(inout) :: work_conc !< The rate of change of
+                                                        !! concentrations [Conc T-1 ~> Conc s-1]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(inout) :: work_cont !< The rate of change of
+                                                        !! cell-integrated tracer content
+                                                        !! [Conc H T-1 ~> Conc m s-1 or Conc kg m-2 s-1]
+  ! Local variables
+  integer :: i, j, k, ii, jj
+
+  do concurrent (k=1:GV%ke, jj=1:jje, ii=1:iie, do_col(ii,jj)) DO_LOCALITY(local(i, j))
+    i = isb + ii - 1 ; j = jsb + jj - 1
+
+    ! Possibly underflow any very tiny tracer concentrations to 0.  Note that this is not conservative!
+    if (conc_underflow > 0.0) then
+      if (abs(u1_b(ii,jj,k)) < conc_underflow) u1_b(ii,jj,k) = 0.0
+    endif
+
+    ! Intermediate steps for tendency of tracer concentration and tracer content.
+    if (do_conc) work_conc(i,j,k) = (u1_b(ii,jj,k) - u0_b(ii,jj,k)) * Idt
+    if (do_cont) work_cont(i,j,k) = (u1_b(ii,jj,k)*h1_b(ii,jj,k) - u0_b(ii,jj,k)*h0_b(ii,jj,k)) * Idt
+
+    ! update tracer concentration
+    tr(i,j,k) = u1_b(ii,jj,k)
+  enddo
+
+end subroutine finish_tracer_block
 
 !> This routine sets the thicknesses at velocity points used for vertical remapping.
 !! h_new, h_u and h_v must be on the device, and h_u and h_v are current there on return.
