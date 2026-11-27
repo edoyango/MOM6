@@ -1199,7 +1199,6 @@ subroutine finish_tracer_block(G, GV, isb, jsb, nii, njj, iie, jje, do_col, h0_b
 end subroutine finish_tracer_block
 
 !> This routine sets the thicknesses at velocity points used for vertical remapping.
-!! h_new, h_u and h_v must be on the device, and h_u and h_v are current there on return.
 subroutine ALE_remap_set_h_vel(CS, G, GV, h_new, h_u, h_v, OBC, debug)
   type(ALE_CS),                              intent(in)    :: CS      !< ALE control structure
   type(ocean_grid_type),                     intent(in)    :: G       !< Ocean grid structure
@@ -1218,19 +1217,21 @@ subroutine ALE_remap_set_h_vel(CS, G, GV, h_new, h_u, h_v, OBC, debug)
 
   ! Local variables
   logical :: show_call_tree
-  integer :: i, j, k, nz
+  integer :: i, j, k
 
   show_call_tree = .false.
   if (present(debug)) show_call_tree = debug
   if (show_call_tree) call callTree_enter("ALE_remap_set_h_vel()")
 
-  ! Build the u- and v-velocity grid thicknesses for remapping.
-  nz = GV%ke
+  ! Arrays that are already on the device are used there, while the others are copied.
+  !$omp target enter data map(to: h_new, h_u, h_v)
 
-  do concurrent (k=1:nz, j=G%jsc:G%jec, I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.)
+  ! Build the u- and v-velocity grid thicknesses for remapping.
+
+  do concurrent (k=1:GV%ke, j=G%jsc:G%jec, I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.)
     h_u(I,j,k) = 0.5*(h_new(i,j,k) + h_new(i+1,j,k))
   enddo
-  do concurrent (k=1:nz, J=G%JscB:G%JecB, i=G%isc:G%iec, G%mask2dCv(i,J)>0.)
+  do concurrent (k=1:GV%ke, J=G%JscB:G%JecB, i=G%isc:G%iec, G%mask2dCv(i,J)>0.)
     h_v(i,J,k) = 0.5*(h_new(i,j,k) + h_new(i,j+1,k))
   enddo
 
@@ -1239,21 +1240,19 @@ subroutine ALE_remap_set_h_vel(CS, G, GV, h_new, h_u, h_v, OBC, debug)
 
   ! Take open boundary conditions into account.
   if (associated(OBC)) then
-#ifdef __NVCOMPILER_OPENMP_GPU
-    call MOM_error(FATAL, "ALE_remap_set_h_vel: Open boundary conditions are not supported in GPU builds.")
-#endif
     !$omp target update from(h_new, h_u, h_v)
     call ALE_remap_set_h_vel_OBC(G, GV, h_new, h_u, h_v, OBC)
     !$omp target update to(h_u, h_v)
   endif
+
+  !$omp target exit data map(from: h_u, h_v) map(release: h_new)
 
   if (show_call_tree) call callTree_leave("ALE_remap_set_h_vel()")
 
 end subroutine ALE_remap_set_h_vel
 
 !> This routine sets the thicknesses at velocity points used for vertical remapping using a
-!! combination of the old grid and interface movements.  h_new, h_old, dzInterface, h_u and h_v
-!! must be on the device, and h_u and h_v are current there on return.
+!! combination of the old grid and interface movements.
 subroutine ALE_remap_set_h_vel_via_dz(CS, G, GV, h_new, h_u, h_v, OBC, h_old, dzInterface, debug)
   type(ALE_CS),                              intent(in)    :: CS           !< ALE control structure
   type(ocean_grid_type),                     intent(in)    :: G            !< Ocean grid structure
@@ -1279,22 +1278,24 @@ subroutine ALE_remap_set_h_vel_via_dz(CS, G, GV, h_new, h_u, h_v, OBC, h_old, dz
 
   ! Local variables
   logical :: show_call_tree
-  integer :: i, j, k, nz
+  integer :: i, j, k
 
   show_call_tree = .false.
   if (present(debug)) show_call_tree = debug
   if (show_call_tree) call callTree_enter("ALE_remap_set_h_vel()")
 
-  ! Build the u- and v-velocity grid thicknesses for remapping using the old grid and interface movement.
-  nz = GV%ke
+  ! Arrays that are already on the device are used there, while the others are copied.
+  !$omp target enter data map(to: h_new, h_old, dzInterface, h_u, h_v)
 
-  do concurrent (k=1:nz, j=G%jsc:G%jec, I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.)
+  ! Build the u- and v-velocity grid thicknesses for remapping using the old grid and interface movement.
+
+  do concurrent (k=1:GV%ke, j=G%jsc:G%jec, I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.)
     h_u(I,j,k) = max( 0., 0.5*(h_old(i,j,k) + h_old(i+1,j,k)) + &
             0.5 * (( dzInterface(i,j,k) + dzInterface(i+1,j,k) ) - &
                    ( dzInterface(i,j,k+1) + dzInterface(i+1,j,k+1) )) )
   enddo
 
-  do concurrent (k=1:nz, J=G%JscB:G%JecB, i=G%isc:G%iec, G%mask2dCv(i,J)>0.)
+  do concurrent (k=1:GV%ke, J=G%JscB:G%JecB, i=G%isc:G%iec, G%mask2dCv(i,J)>0.)
     h_v(i,J,k) = max( 0., 0.5*(h_old(i,j,k) + h_old(i,j+1,k)) + &
             0.5 * (( dzInterface(i,j,k) + dzInterface(i,j+1,k) ) - &
                    ( dzInterface(i,j,k+1) + dzInterface(i,j+1,k+1) )) )
@@ -1305,13 +1306,12 @@ subroutine ALE_remap_set_h_vel_via_dz(CS, G, GV, h_new, h_u, h_v, OBC, h_old, dz
 
   ! Take open boundary conditions into account.
   if (associated(OBC)) then
-#ifdef __NVCOMPILER_OPENMP_GPU
-    call MOM_error(FATAL, "ALE_remap_set_h_vel_via_dz: Open boundary conditions are not supported in GPU builds.")
-#endif
     !$omp target update from(h_new, h_u, h_v)
     call ALE_remap_set_h_vel_OBC(G, GV, h_new, h_u, h_v, OBC)
     !$omp target update to(h_u, h_v)
   endif
+
+  !$omp target exit data map(from: h_u, h_v) map(release: h_new, h_old, dzInterface)
 
   if (show_call_tree) call callTree_leave("ALE_remap_set_h_vel()")
 
@@ -1334,64 +1334,65 @@ subroutine ALE_remap_set_h_vel_partial(CS, G, GV, h_mask, h_u, h_v)
                                                                            !! points [H ~> m or kg m-2]
   ! Local variables
   real, dimension(SZI_(G),SZJ_(G)) :: h_tot  ! The vertically summed thicknesses [H ~> m or kg m-2]
+  real, dimension(SZIB_(G),SZJ_(G)) :: h_rsum_u ! The running sums of h_u from the top [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJB_(G)) :: h_rsum_v ! The running sums of h_v from the top [H ~> m or kg m-2]
   real :: h_mask_vel ! A depth below which the thicknesses at a velocity point are masked out [H ~> m or kg m-2]
-  integer :: i, j, k, nz
+  integer :: i, j, k
 
-  nz = GV%ke
-  !$omp target enter data map(alloc: h_tot)
+  ! The thicknesses are current on the device.
+  !$omp target enter data map(alloc: h_tot, h_rsum_u, h_rsum_v)
 
-  do concurrent (j=G%jsc-1:G%jec+1, i=G%isc-1:G%iec+1) DO_LOCALITY(local(k))
+  do concurrent (j=G%jsd:G%jed, i=G%isd:G%ied)
     h_tot(i,j) = 0.0
-    do k=1,nz
-      h_tot(i,j) = h_tot(i,j) + h_mask(i,j,k)
+  enddo
+  do concurrent (j=G%jsc-1:G%jec+1) DO_LOCALITY(local(k))
+    do k=1,GV%ke
+      do concurrent (i=G%isc-1:G%iec+1)
+        h_tot(i,j) = h_tot(i,j) + h_mask(i,j,k)
+      enddo
     enddo
   enddo
 
-  do concurrent (j=G%jsc:G%jec, I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.) DO_LOCALITY(local(h_mask_vel))
-    h_mask_vel = min(h_tot(i,j), h_tot(i+1,j))
-    call apply_partial_cell_mask(G%IsdB, G%IedB, G%jsd, G%jed, nz, I, j, h_u, h_mask_vel)
+  ! Mask out thicknesses to 0 when their running sum exceeds h_mask_vel.
+  do concurrent (j=G%jsc:G%jec, I=G%IscB:G%IecB)
+    h_rsum_u(I,j) = 0.0
+  enddo
+  do concurrent (j=G%jsc:G%jec) DO_LOCALITY(local(k))
+    do k=1,GV%ke
+      do concurrent (I=G%IscB:G%IecB, G%mask2dCu(I,j)>0.) DO_LOCALITY(local(h_mask_vel))
+        h_mask_vel = min(h_tot(i,j), h_tot(i+1,j))
+        if (h_u(I,j,k) > h_mask_vel - h_rsum_u(I,j)) then
+          ! This thickness is reduced because it extends below the shallower neighboring bathymetry.
+          h_u(I,j,k) = max(h_mask_vel - h_rsum_u(I,j), 0.0)
+          h_rsum_u(I,j) = h_mask_vel
+        else
+          h_rsum_u(I,j) = h_rsum_u(I,j) + h_u(I,j,k)
+        endif
+      enddo
+    enddo
   enddo
 
-  do concurrent (J=G%JscB:G%JecB, i=G%isc:G%iec, G%mask2dCv(i,J)>0.) DO_LOCALITY(local(h_mask_vel))
-    h_mask_vel = min(h_tot(i,j), h_tot(i,j+1))
-    call apply_partial_cell_mask(G%isd, G%ied, G%JsdB, G%JedB, nz, i, J, h_v, h_mask_vel)
+  do concurrent (J=G%JscB:G%JecB, i=G%isc:G%iec)
+    h_rsum_v(i,J) = 0.0
+  enddo
+  do concurrent (J=G%JscB:G%JecB) DO_LOCALITY(local(k))
+    do k=1,GV%ke
+      do concurrent (i=G%isc:G%iec, G%mask2dCv(i,J)>0.) DO_LOCALITY(local(h_mask_vel))
+        h_mask_vel = min(h_tot(i,j), h_tot(i,j+1))
+        if (h_v(i,J,k) > h_mask_vel - h_rsum_v(i,J)) then
+          ! This thickness is reduced because it extends below the shallower neighboring bathymetry.
+          h_v(i,J,k) = max(h_mask_vel - h_rsum_v(i,J), 0.0)
+          h_rsum_v(i,J) = h_mask_vel
+        else
+          h_rsum_v(i,J) = h_rsum_v(i,J) + h_v(i,J,k)
+        endif
+      enddo
+    enddo
   enddo
 
-  !$omp target exit data map(delete: h_tot)
+  !$omp target exit data map(delete: h_tot, h_rsum_u, h_rsum_v)
 
 end subroutine ALE_remap_set_h_vel_partial
-
-!> Mask out the thicknesses in the column (i,j) of h1 after their running vertical sum exceeds h_mask.
-!! The bounds of h1 are passed so that this works for thicknesses at either velocity point.
-pure subroutine apply_partial_cell_mask(isd, ied, jsd, jed, nz, i, j, h1, h_mask)
-  !$omp declare target
-  integer, intent(in)    :: isd  !< The lower i-bound of h1
-  integer, intent(in)    :: ied  !< The upper i-bound of h1
-  integer, intent(in)    :: jsd  !< The lower j-bound of h1
-  integer, intent(in)    :: jed  !< The upper j-bound of h1
-  integer, intent(in)    :: nz   !< The number of layers in h1
-  integer, value         :: i    !< The i-index of the column
-  integer, value         :: j    !< The j-index of the column
-  real, dimension(isd:ied,jsd:jed,nz), &
-                 intent(inout) :: h1 !< Thicknesses to be masked out after their running vertical sum
-                                     !! exceeds h_mask [H ~> m or kg m-2]
-  real,          intent(in)    :: h_mask !< The depth after which the thicknesses in h1 are
-                                     !! masked out [H ~> m or kg m-2]
-  ! Local variables
-  real :: h1_rsum  ! The running sum of h1 [H ~> m or kg m-2]
-  integer :: k
-
-  h1_rsum = 0.0
-  do k=1,nz
-    if (h1(i,j,k) > h_mask - h1_rsum) then
-      ! This thickness is reduced because it extends below the shallower neighboring bathymetry.
-      h1(i,j,k) = max(h_mask - h1_rsum, 0.0)
-      h1_rsum = h_mask
-    else
-      h1_rsum = h1_rsum + h1(i,j,k)
-    endif
-  enddo
-end subroutine apply_partial_cell_mask
 
 ! Reset thicknesses at velocity points on open boundary condition segments
 subroutine ALE_remap_set_h_vel_OBC(G, GV, h_new, h_u, h_v, OBC)
