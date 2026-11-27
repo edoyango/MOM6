@@ -394,8 +394,8 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
   call get_param(param_file, mdl, "ICE_SHELF", ice_shelf, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "OBC_NUMBER_OF_SEGMENTS", nOBC_segments, default=0, do_not_log=.true.)
   if (GV%ke > fixed_col_extent) call MOM_error(FATAL, "ALE_init: GPU builds of the ALE require "//&
-      "GV%ke <= fixed_col_extent; increase fixed_col_extent in MOM_ALE.F90, MOM_remapping.F90, "//&
-      "MOM_regridding.F90, coord_zlike.F90, PCM_functions.F90 and PLM_functions.F90 (PLM_max_cells).")
+      "GV%ke <= fixed_col_extent; increase fixed_col_extent in MOM_ALE.F90, MOM_remapping.F90 "//&
+      "and MOM_regridding.F90.")
   if (.not.(GV%Boussinesq .or. GV%semi_Boussinesq)) call MOM_error(FATAL, &
       "ALE_init: GPU builds do not support ALE in non-Boussinesq mode.")
   if (nOBC_segments > 0) call MOM_error(FATAL, &

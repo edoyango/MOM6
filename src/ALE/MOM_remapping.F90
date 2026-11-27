@@ -14,9 +14,8 @@ use regrid_edge_values, only : edge_values_explicit_h4, edge_values_implicit_h4
 use regrid_edge_values, only : edge_values_explicit_h4cw
 use regrid_edge_values, only : edge_values_implicit_h4, edge_values_implicit_h6
 use regrid_edge_values, only : edge_slopes_implicit_h3, edge_slopes_implicit_h5
-use PCM_functions, only : PCM_reconstruction, PCM_reconstruction_columns
-use PLM_functions, only : PLM_reconstruction, PLM_boundary_extrapolation, PLM_reconstruction_columns
-use PLM_functions, only : PLM_max_cells
+use PCM_functions, only : PCM_reconstruction, PCM_reconstruction_block
+use PLM_functions, only : PLM_reconstruction, PLM_boundary_extrapolation, PLM_reconstruction_block
 use PPM_functions, only : PPM_reconstruction, PPM_boundary_extrapolation
 use PPM_functions, only : PPM_monotonicity
 use PQM_functions, only : PQM_reconstruction, PQM_boundary_extrapolation_v1
@@ -403,16 +402,16 @@ subroutine remapping_core_h_columns(CS, n0, n1, nib, njb, iie, jje, active, h0, 
   ! Local variables
   real, allocatable :: ppoly_E(:,:,:,:)     ! Edge values of the polynomials [A]
   real, allocatable :: ppoly_coefs(:,:,:,:) ! Coefficients of the polynomial reconstructions [A]
+  real, allocatable :: slp(:,:,:)   ! Work array for the PLM slopes [A]
+  real, allocatable :: mslp(:,:,:)  ! Work array for the monotonized PLM slopes [A]
   real, allocatable :: h0_col(:)  ! A column of source grid cell widths, for the host path [H]
   real, allocatable :: u0_col(:)  ! A column of source grid cell averages, for the host path [A]
   real, allocatable :: h1_col(:)  ! A column of target grid cell widths, for the host path [H]
   real, allocatable :: u1_col(:)  ! A column of target grid cell averages, for the host path [A]
   logical, allocatable :: PCM_col(:) ! A column of PCM_cell, for the host path
-  real :: h_neglect    ! A negligibly small width for the purpose of cell reconstructions [H]
   logical :: on_block  ! If true, this remapping is done on the whole block
   logical :: force_bounds_in_subcell ! If true, force the sub-cell values to be bounded
   logical :: force_bounds_in_target  ! If true, force the target cell values to be bounded
-  logical :: boundary_extrapolation  ! If true, extrapolate the edge values in the boundary cells
   integer :: local_remapping_scheme ! The reconstruction scheme used, as in build_reconstructions_1d
   integer :: iMethod   ! An integer indicating the integration method used
   integer :: ncoef     ! The number of polynomial coefficients
@@ -421,40 +420,33 @@ subroutine remapping_core_h_columns(CS, n0, n1, nib, njb, iie, jje, active, h0, 
   local_remapping_scheme = reconstruction_scheme(CS%remapping_scheme, n0)
   on_block = ((local_remapping_scheme == REMAPPING_PCM) .or. (local_remapping_scheme == REMAPPING_PLM)) .and. &
              (CS%remapping_scheme /= REMAPPING_VIA_CLASS) .and. CS%om4_remap_via_sub_cells .and. &
-             (.not.CS%check_reconstruction) .and. (.not.CS%check_remapping) .and. (.not.present(PCM_cell))
+             (.not.CS%check_reconstruction) .and. (.not.CS%check_remapping) .and. (.not.present(PCM_cell)) .and. &
+             (.not.CS%boundary_extrapolation)
 
   if (on_block) then
 #ifdef __NVCOMPILER_OPENMP_GPU
     if (max(n0, n1) > fixed_col_extent) call MOM_error(FATAL, "remapping_core_h_columns: GPU builds "//&
         "require no more than fixed_col_extent cells in a column; increase fixed_col_extent in "//&
-        "MOM_remapping.F90, PCM_functions.F90 and PLM_functions.F90 (PLM_max_cells).")
+        "MOM_remapping.F90.")
 #endif
-    ncoef = 1 ; iMethod = INTEGRATION_PCM
-    if (local_remapping_scheme == REMAPPING_PLM) then
-      ncoef = 2 ; iMethod = INTEGRATION_PLM
-    endif
-    h_neglect = CS%h_neglect
-    boundary_extrapolation = CS%boundary_extrapolation
+    ncoef = 1
+    if (local_remapping_scheme == REMAPPING_PLM) ncoef = 2
     force_bounds_in_subcell = CS%force_bounds_in_subcell
     force_bounds_in_target = CS%force_bounds_in_target
 
-    allocate(ppoly_E(nib,njb,n0,2), ppoly_coefs(nib,njb,n0,ncoef))
-    !$omp target enter data map(alloc: ppoly_E, ppoly_coefs)
+    allocate(ppoly_E(nib,njb,n0,2), ppoly_coefs(nib,njb,n0,2), slp(nib,njb,n0), mslp(nib,njb,n0))
+    !$omp target enter data map(alloc: ppoly_E, ppoly_coefs, slp, mslp)
 
-    if (local_remapping_scheme == REMAPPING_PCM) then
-      call PCM_reconstruction_columns(n0, nib, njb, iie, jje, active, u0, ppoly_E, ppoly_coefs)
-    else
-      call PLM_reconstruction_columns(n0, nib, njb, iie, jje, active, h0, u0, ppoly_E, ppoly_coefs, h_neglect, &
-                                      boundary_extrapolation)
-    endif
+    call build_reconstructions_block(CS, nib, njb, iie, jje, n0, active, h0, u0, ppoly_coefs, ppoly_E, &
+                                     slp, mslp, iMethod)
 
     do concurrent (jj=1:jje, ii=1:iie, active(ii,jj))
       call remap_om4_block_column(n0, n1, nib, njb, ncoef, ii, jj, h0, u0, ppoly_E, ppoly_coefs, h1, iMethod, &
                                   force_bounds_in_subcell, force_bounds_in_target, u1)
     enddo
 
-    !$omp target exit data map(delete: ppoly_E, ppoly_coefs)
-    deallocate(ppoly_E, ppoly_coefs)
+    !$omp target exit data map(delete: ppoly_E, ppoly_coefs, slp, mslp)
+    deallocate(ppoly_E, ppoly_coefs, slp, mslp)
   else
 #ifdef __NVCOMPILER_OPENMP_GPU
     call MOM_error(FATAL, "remapping_core_h_columns: GPU builds only support PCM or PLM remapping with "//&
@@ -683,10 +675,6 @@ subroutine build_reconstructions_1d( CS, n0, h0, u0, ppoly_r_coefs, &
       call PCM_reconstruction( n0, u0, ppoly_r_E, ppoly_r_coefs)
       iMethod = INTEGRATION_PCM
     case ( REMAPPING_PLM )
-#ifdef __NVCOMPILER_OPENMP_GPU
-      if (n0 > PLM_max_cells) call MOM_error(FATAL, "build_reconstructions_1d: GPU builds of "//&
-          "PLM_reconstruction handle no more than PLM_max_cells cells in a column.")
-#endif
       call PLM_reconstruction( n0, h0, u0, ppoly_r_E, ppoly_r_coefs, h_neglect )
       if ( CS%boundary_extrapolation ) then
         call PLM_boundary_extrapolation( n0, h0, u0, ppoly_r_E, ppoly_r_coefs, h_neglect)
@@ -776,6 +764,68 @@ subroutine build_reconstructions_1d( CS, n0, h0, u0, ppoly_r_coefs, &
   endif
 
 end subroutine build_reconstructions_1d
+
+!> Creates the PCM or PLM polynomial reconstructions of a block of columns, as in
+!! build_reconstructions_1d, with the cells in the last array index.
+subroutine build_reconstructions_block(CS, nib, njb, iie, jje, n0, do_col, h0, u0, ppoly_r_coefs, &
+                                       ppoly_r_E, slp, mslp, iMethod, PCM_cell)
+  type(remapping_CS), intent(in) :: CS  !< Remapping control structure
+  integer,            intent(in) :: nib !< The first dimension of the block arrays
+  integer,            intent(in) :: njb !< The second dimension of the block arrays
+  integer,            intent(in) :: iie !< The number of columns of this block in the first dimension
+  integer,            intent(in) :: jje !< The number of columns of this block in the second dimension
+  integer,            intent(in) :: n0  !< Number of cells on source grid
+  logical, dimension(nib,njb),      intent(in)    :: do_col !< True for the columns to reconstruct
+  real,    dimension(nib,njb,n0),   intent(in)    :: h0 !< Cell widths on source grid [H]
+  real,    dimension(nib,njb,n0),   intent(in)    :: u0 !< Cell averages on source grid [A]
+  real,    dimension(nib,njb,n0,2), intent(inout) :: ppoly_r_coefs !< Coefficients of polynomial [A]
+  real,    dimension(nib,njb,n0,2), intent(inout) :: ppoly_r_E !< Edge value of polynomial [A]
+  real,    dimension(nib,njb,n0),   intent(inout) :: slp  !< Work array for the PLM slopes [A]
+  real,    dimension(nib,njb,n0),   intent(inout) :: mslp !< Work array for the monotonized PLM slopes [A]
+  integer,                          intent(out)   :: iMethod !< Integration method
+  logical, dimension(nib,njb,n0), optional, intent(in) :: PCM_cell !< If present, use PCM remapping for
+                                                       !! cells from the source grid where this is true.
+
+  ! Local variables
+  integer :: local_remapping_scheme
+  integer :: ii, jj, k
+
+  if (CS%boundary_extrapolation) call MOM_error(FATAL, 'MOM_remapping, build_reconstructions_block: '//&
+                                                'boundary extrapolation is not supported.')
+
+  iMethod = -999
+
+  local_remapping_scheme = CS%remapping_scheme
+  if (n0<=1) then
+    local_remapping_scheme = REMAPPING_PCM
+  elseif (n0<=3) then
+    local_remapping_scheme = min( local_remapping_scheme, REMAPPING_PLM )
+  endif
+
+  select case ( local_remapping_scheme )
+    case ( REMAPPING_PCM )
+      call PCM_reconstruction_block(nib, njb, iie, jje, n0, do_col, u0, ppoly_r_E, ppoly_r_coefs)
+      iMethod = INTEGRATION_PCM
+    case ( REMAPPING_PLM )
+      call PLM_reconstruction_block(nib, njb, iie, jje, n0, do_col, h0, u0, ppoly_r_E, ppoly_r_coefs, &
+                                    slp, mslp, CS%h_neglect)
+      iMethod = INTEGRATION_PLM
+    case default
+      call MOM_error( FATAL, 'MOM_remapping, build_reconstructions_block: '//&
+           'only the PCM and PLM schemes are supported.' )
+  end select
+
+  if (present(PCM_cell)) then
+    ! Change the coefficients to those for the piecewise constant method in indicated cells.
+    do concurrent (k=1:n0, jj=1:jje, ii=1:iie, do_col(ii,jj) .and. PCM_cell(ii,jj,k))
+      ppoly_r_coefs(ii,jj,k,1) = u0(ii,jj,k)
+      ppoly_r_E(ii,jj,k,1) = u0(ii,jj,k)
+      ppoly_r_E(ii,jj,k,2) = u0(ii,jj,k)
+      ppoly_r_coefs(ii,jj,k,2) = 0.0
+    enddo
+  endif
+
+end subroutine build_reconstructions_block
 
 !> Checks that edge values and reconstructions satisfy bounds
 subroutine check_reconstructions_1d(n0, h0, u0, deg, boundary_extrapolation, &
@@ -2126,6 +2176,76 @@ subroutine test_recon_consistency(test, scheme, n0, niter, h_neglect)
 
 end subroutine test_recon_consistency
 
+!> Test that the block reconstructions agree bitwise with build_reconstructions_1d on random columns
+subroutine test_recon_block(test, scheme, n0, niter, h_neglect, use_PCM_cell)
+  type(testing),    intent(inout) :: test    !< Unit testing convenience functions
+  character(len=*), intent(in)    :: scheme  !< Name of scheme to use
+  integer,          intent(in)    :: n0      !< Number of source cells
+  integer,          intent(in)    :: niter   !< Number of randomized blocks to try
+  real,             intent(in)    :: h_neglect !< A negligibly small width used in cell reconstructions [H]
+  logical,          intent(in)    :: use_PCM_cell !< If true, use PCM in randomly chosen cells
+  ! Local
+  integer, parameter :: nib = 5, njb = 3 ! Block array sizes; the last i column is not used
+  type(remapping_CS) :: CS ! Remapping control structure
+  real :: h0(nib,njb,n0)   ! Source grid [H]
+  real :: u0(nib,njb,n0)   ! Source values [A]
+  real :: rnd(nib,njb,n0)  ! Random numbers [nondim]
+  real :: rnd2(nib,njb)    ! Random numbers [nondim]
+  real :: E(nib,njb,n0,2)  ! Block edge values [A]
+  real :: coefs(nib,njb,n0,2) ! Block polynomial coefficients [A]
+  real :: slp(nib,njb,n0), mslp(nib,njb,n0) ! Block work arrays [A]
+  logical :: do_col(nib,njb) ! Columns to reconstruct
+  logical :: PCM(nib,njb,n0) ! Cells to reconstruct with PCM
+  real :: E1(n0,2)         ! Column edge values [A]
+  real :: S1(n0,2)         ! Column edge slopes [A H-1]
+  real, allocatable :: coefs1(:,:) ! Column polynomial coefficients [A]
+  integer :: iMethod, iMethod1 ! Integration methods
+  integer :: iter, ii, jj, k, nc
+  logical :: error ! Indicates a difference
+  character(len=64) :: label ! Generated label
+
+  call initialize_remapping(CS, scheme, boundary_extrapolation=.false., nk=n0, &
+                            h_neglect=h_neglect, h_neglect_edge=h_neglect)
+  nc = CS%degree + 1
+  allocate(coefs1(n0,nc))
+
+  error = .false.
+  do iter = 1, niter
+    call random_number(h0) ; h0(:,:,:) = max(0., h0(:,:,:) - 0.1) ! About 10% vanished cells
+    call random_number(u0)
+    if (mod(iter, 2) == 0) then ! Mostly monotonic profiles, so that not all slopes are limited to zero
+      do k=2,n0 ; u0(:,:,k) = u0(:,:,k-1) + (u0(:,:,k) - 0.2) ; enddo
+    endif
+    call random_number(rnd) ; PCM(:,:,:) = use_PCM_cell .and. (rnd(:,:,:) > 0.8)
+    call random_number(rnd2) ; do_col(:,:) = (rnd2(:,:) > 0.1)
+    if (use_PCM_cell) then
+      call build_reconstructions_block(CS, nib, njb, nib-1, njb, n0, do_col, h0, u0, coefs, E, &
+                                       slp, mslp, iMethod, PCM)
+    else
+      call build_reconstructions_block(CS, nib, njb, nib-1, njb, n0, do_col, h0, u0, coefs, E, &
+                                       slp, mslp, iMethod)
+    endif
+    do jj=1,njb ; do ii=1,nib-1 ; if (do_col(ii,jj)) then
+      if (use_PCM_cell) then
+        call build_reconstructions_1d(CS, n0, h0(ii,jj,:), u0(ii,jj,:), coefs1, E1, S1, iMethod1, &
+                                      h_neglect, h_neglect, PCM_cell=PCM(ii,jj,:))
+      else
+        call build_reconstructions_1d(CS, n0, h0(ii,jj,:), u0(ii,jj,:), coefs1, E1, S1, iMethod1, &
+                                      h_neglect, h_neglect)
+      endif
+      if ((iMethod /= iMethod1) .or. any(E(ii,jj,:,:) /= E1(:,:)) .or. &
+          any(coefs(ii,jj,:,1:nc) /= coefs1(:,:))) error = .true.
+    endif ; enddo ; enddo
+  enddo
+
+  write(label, '(a,i0,a,l1)') 'block '//trim(scheme)//' reconstructions, n0=', n0, ', PCM_cell=', use_PCM_cell
+  call test%test(error, trim(label))
+
+  deallocate(coefs1)
+  call end_remapping(CS)
+
+end subroutine test_recon_block
+
 !> Test that remapping a uniform field remains uniform
 subroutine test_preserve_uniform(test, scheme, n0, niter, h_neglect)
   type(testing),      intent(inout) :: test    !< Unit testing convenience functions
@@ -3172,6 +3292,13 @@ logical function remapping_unit_tests(verbose, num_comp_samp)
 
   call end_remapping(CS)
   call end_remapping(CS2)
+
+  ! The block routines must agree bitwise with the column routines.
+  if (verbose) write(test%stdout,*) '  - - - - - block vs column tests - - - - -'
+  call test_recon_block(test, 'PLM', 9, ntests, h_neglect, .false.)
+  call test_recon_block(test, 'PLM', 9, ntests, h_neglect, .true.)
+  call test_recon_block(test, 'PCM', 9, ntests, h_neglect, .true.)
+  call test_recon_block(test, 'PLM', 2, ntests, h_neglect, .false.)
 
   remapping_unit_tests = test%summarize('remapping_unit_tests')
 
