@@ -3503,7 +3503,11 @@ logical function regridding_block_supported(CS, reason)
   character(len=120) :: mesg
 
   mesg = ""
-  if (CS%regridding_scheme /= REGRIDDING_ZSTAR) mesg = "only the ZSTAR coordinate is supported."
+  if (CS%regridding_scheme == REGRIDDING_RHO) then
+    if (.not.interp_block_supported(CS%interp_CS, mesg)) mesg = "RHO coordinate: "//trim(mesg)
+  elseif (CS%regridding_scheme /= REGRIDDING_ZSTAR) then
+    mesg = "only the ZSTAR and RHO coordinates are supported."
+  endif
   regridding_block_supported = (len_trim(mesg) == 0)
   if (present(reason)) reason = mesg
 
