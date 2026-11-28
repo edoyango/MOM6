@@ -61,7 +61,7 @@ use MOM_ALE,                   only : ALE_updateVerticalGridType, ALE_remap_init
 use MOM_ALE,                   only : ALE_remap_tracers, ALE_remap_velocities
 use MOM_ALE,                   only : ALE_remap_set_h_vel, ALE_remap_set_h_vel_via_dz
 use MOM_ALE,                   only : ALE_update_regrid_weights, pre_ALE_diagnostics, ALE_register_diags
-use MOM_ALE,                   only : ALE_set_extrap_boundaries
+use MOM_ALE,                   only : ALE_set_extrap_boundaries, pre_ALE_adjusts_state
 use MOM_ALE_sponge,            only : rotate_ALE_sponge, update_ALE_sponge_field
 use MOM_barotropic,            only : Barotropic_CS
 use MOM_boundary_update,       only : call_OBC_register, OBC_register_end, update_OBC_CS
@@ -2039,6 +2039,7 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
   logical :: PCM_cell(SZI_(G),SZJ_(G),SZK_(GV)) ! If true, PCM remapping should be used in a cell.
   logical :: use_ice_shelf ! Needed for selecting the right ALE interface.
   logical :: debug_redundant ! If true, check redundant values on PE boundaries when debugging.
+  !$ logical :: adjust_state ! If true, pre_ALE_adjustments may change h and the tracers on the host.
   logical :: showCallTree
   type(group_pass_type) :: pass_T_S_h
   type(group_pass_type) :: pass_h_new ! A group halo pass for the old and new thicknesses
@@ -2097,7 +2098,16 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
   call pre_ALE_diagnostics(G, GV, US, h, u, v, tv, CS%ALE_CSp)
   call ALE_update_regrid_weights(dtdia, CS%ALE_CSp)
   ! Do any necessary adjustments ot the state prior to remapping.
-  call pre_ALE_adjustments(G, GV, US, h, tv, CS%tracer_Reg, CS%ALE_CSp, u, v, state_on_device=.true.)
+  !$ adjust_state = pre_ALE_adjusts_state(CS%ALE_CSp)
+  !$omp target update from(h) if(adjust_state)
+  !$ do m=1,ntr
+    !$omp target update from(CS%tracer_Reg%Tr(m)%t) if(adjust_state)
+  !$ enddo
+  call pre_ALE_adjustments(G, GV, US, h, tv, CS%tracer_Reg, CS%ALE_CSp, u, v)
+  !$omp target update to(h) if(adjust_state)
+  !$ do m=1,ntr
+    !$omp target update to(CS%tracer_Reg%Tr(m)%t) if(adjust_state)
+  !$ enddo
   ! Adjust the target grids for diagnostics, in case there have been thickness adjustments.
   call cpu_clock_begin(id_clock_ALE_diag_grids)
   call diag_update_remap_grids(CS%diag, state_on_device=.true.)

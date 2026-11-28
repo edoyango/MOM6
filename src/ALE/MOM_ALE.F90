@@ -160,6 +160,7 @@ public ALE_initThicknessToCoord
 public ALE_update_regrid_weights
 public pre_ALE_diagnostics
 public pre_ALE_adjustments
+public pre_ALE_adjusts_state
 public ALE_remap_init_conds
 public ALE_register_diags
 public ALE_set_extrap_boundaries
@@ -556,7 +557,7 @@ end subroutine pre_ALE_diagnostics
 
 !> Potentially do some preparatory work, such as convective adjustment, to clean up the model
 !! state before regridding.
-subroutine pre_ALE_adjustments(G, GV, US, h, tv, Reg, CS, u, v, state_on_device)
+subroutine pre_ALE_adjustments(G, GV, US, h, tv, Reg, CS, u, v)
   type(ocean_grid_type),                      intent(in)    :: G   !< Ocean grid informations
   type(verticalGrid_type),                    intent(in)    :: GV  !< Ocean vertical grid structure
   type(unit_scale_type),                      intent(in)    :: US  !< A dimensional unit scaling type
@@ -569,37 +570,29 @@ subroutine pre_ALE_adjustments(G, GV, US, h, tv, Reg, CS, u, v, state_on_device)
                                     optional, intent(inout) :: u   !< Zonal velocity field [L T-1 ~> m s-1]
   real, dimension(SZI_(G),SZJB_(G),SZK_(GV)), &
                                     optional, intent(inout) :: v   !< Meridional velocity field [L T-1 ~> m s-1]
-  logical,                          optional, intent(in)    :: state_on_device !< If true, the device copies
-                                                                   !! of h and the tracers are current, but the
-                                                                   !! adjustments are done on the host.
-  integer :: ntr, m
-  logical :: on_device
 
-  on_device = .false. ; if (present(state_on_device)) on_device = state_on_device
-  ntr = 0 ; if (associated(Reg)) ntr = Reg%ntr
-  if (on_device .and. (CS%do_conv_adj .or. CS%use_hybgen_unmix)) then
-    !$omp target update from(h)
-    do m=1,ntr
-      !$omp target update from(Reg%Tr(m)%t)
-    enddo
-  endif
+  integer :: ntr
 
   ! Do column-wise convective adjustment.
   ! Tracers and velocities should probably also undergo consistent adjustments.
   if (CS%do_conv_adj) call convective_adjustment(G, GV, h, tv)
 
   if (CS%use_hybgen_unmix) then
+    ntr = 0 ; if (associated(Reg)) ntr = Reg%ntr
     call hybgen_unmix(G, GV, US, CS%hybgen_unmixCS, tv, Reg, ntr, h)
   endif
 
-  if (on_device .and. (CS%do_conv_adj .or. CS%use_hybgen_unmix)) then
-    !$omp target update to(h)
-    do m=1,ntr
-      !$omp target update to(Reg%Tr(m)%t)
-    enddo
-  endif
-
 end subroutine pre_ALE_adjustments
+
+!> Returns true if pre_ALE_adjustments may change the thicknesses or tracers.  This is only needed to
+!! decide whether the GPU-CPU data transfers around pre_ALE_adjustments are needed, and it gets around
+!! the privacy of the do_conv_adj and use_hybgen_unmix flags.  Remove it once convective_adjustment
+!! and hybgen_unmix are on the device.
+logical function pre_ALE_adjusts_state(CS)
+  type(ALE_CS), pointer :: CS  !< Regridding parameters and options
+
+  pre_ALE_adjusts_state = CS%do_conv_adj .or. CS%use_hybgen_unmix
+end function pre_ALE_adjusts_state
 
 !> Takes care of building a new grid. The creation of the new grid can be based on z coordinates,
 !! target interface densities, sigma coordinates or any arbitrary coordinate system.
