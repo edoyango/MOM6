@@ -1767,7 +1767,9 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
                    c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie_blk, jje_blk, ks_int=ks_kappa, &
                    ke_int=ke_kappa)
 
-      do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K_src_test, K))
+      any_searching = .false.
+      do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K_src_test, K)) &
+                   DO_LOCALITY(reduce(.or.: any_searching))
         going(II,jj) = searching(II,jj)
         if (searching(II,jj)) then
           valid_dt(II,jj) = .true.
@@ -1807,6 +1809,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
             dt_test(II,jj) = 0.5*dt_test(II,jj)
           endif
         endif
+        any_searching = any_searching .or. searching(II,jj)
       enddo
 
     enddo
