@@ -1562,9 +1562,9 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 end subroutine kappa_shear_block
 
 !> This subroutine calculates shear-driven diffusivity and TKE in the columns of a block.  It works on all of the
-!! segments of the rows of the block together, in a series of offloaded loops over the segments that are separated
-!! only by calls to calculate_projected_state_segment and find_kappa_tke_segment, which have loops over the segments
-!! inside them.  It steps through the iterations on the host, so that the segments advance in step, and the state of
+!! columns of the block together, in a series of offloaded loops over the rows and columns of the block that are
+!! separated only by calls to calculate_projected_state_segment and find_kappa_tke_segment, which have such loops
+!! inside them.  It steps through the iterations on the host, so that the columns advance in step, and the state of
 !! each column is kept in block-sized arrays and the input arrays are worked on in place.  All of its work space is
 !! passed in, so it has no local arrays.
 subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
@@ -1853,16 +1853,14 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                         ! above a layer [nondim]
   real :: wt_b          ! The fraction of a layer thickness identified with the interface
                         ! below a layer [nondim]
-  logical :: any_col    ! True if any column of the segment is worked on in the next step
   integer :: dt_refinements ! The number of 2-fold refinements that will be used
                            ! to estimate the maximum permitted time step.  I.e.,
                            ! the resolution is 1/2^dt_refinements.
   integer :: nz_max     ! The largest number of layers of the columns worked on
-  integer :: k_lo, k_hi ! The range of interfaces worked on by any column of the segment in a loop
-  integer :: k_lim      ! The deepest layer of the columns of the segment that limit their time step, or 0
-  integer :: k_mix      ! The deepest interface of the columns of the segment that are mixing, or 0
-  integer :: iis, iie ! The first and last block-local i-indices of a segment
-  integer :: jj, iseg  ! The block-local j-index of a row and the index of a segment of it
+  integer :: k_hi       ! The deepest interface of the columns of the block that are not mixing, or 0
+  integer :: k_lim      ! The deepest layer of the columns of the block that limit their time step, or 0
+  integer :: k_mix      ! The deepest interface of the columns of the block that are mixing, or 0
+  integer :: jj ! The block-local j-index of a row
   integer :: II, k, nz, itt, itt_dt
 
   Ri_crit = CS%Rino_crit
@@ -2000,8 +1998,8 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
   ! Iterate
   ! ----------------------------------------------------
 
-  ! The iterations run for all of the segments together.  The columns of a segment that has finished all of
-  ! its iterations are inactive, so the loops below do nothing for them.
+  ! The iterations run for all of the columns of the block together.  The columns that have finished all of
+  ! their iterations are inactive, so the loops below do nothing for them.
   do itt=1,CS%max_KS_it
 
     ! ----------------------------------------------------
@@ -2014,68 +2012,53 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                 ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, &
                 going, nib, njb, nw, nseg, iie_blk, jje_blk, kappa_src=kappa_src, local_src=local_src)
 
-    do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                 DO_LOCALITY(local(iis, iie, any_col, k_hi, k_lim, II, k))
-      iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
+    k_lim = 0
+    do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K)) DO_LOCALITY(reduce(max: k_lim))
       ! Determine the range of non-zero values of kappa_out.
-      do II=iis,iie
-        going(II,jj) = active(II,jj)
-        if (active(II,jj)) then
-          ks_kappa(II,jj) = GV%ke+1 ; ke_kappa(II,jj) = 0
-        endif
-      enddo
+      going(II,jj) = active(II,jj)
+      if (active(II,jj)) then
+        ks_kappa(II,jj) = GV%ke+1 ; ke_kappa(II,jj) = 0
+      endif
       do K=2,nz_max
-        any_col = .false.
-        do II=iis,iie ; if (going(II,jj)) any_col = .true. ; enddo
-        if (.not.any_col) exit
-        do II=iis,iie ; if (going(II,jj)) then ; if (K <= nzc(II,jj)) then
+        if (.not.going(II,jj)) exit
+        if (going(II,jj)) then ; if (K <= nzc(II,jj)) then
           if (kappa_out(II,jj,K) > 0.0) then
             ks_kappa(II,jj) = K ; going(II,jj) = .false.
           endif
-        endif ; endif ; enddo
+        endif ; endif
       enddo
-      k_hi = 0
-      do II=iis,iie
-        going(II,jj) = .false.
-        if (active(II,jj)) going(II,jj) = (ks_kappa(II,jj) <= nzc(II,jj))
-        if (going(II,jj)) k_hi = max(k_hi, nzc(II,jj))
-      enddo
-      do k=k_hi,2,-1
-        any_col = .false.
-        do II=iis,iie ; if (going(II,jj)) any_col = .true. ; enddo
-        if (.not.any_col) exit
-        do II=iis,iie ; if (going(II,jj) .and. (k >= ks_kappa(II,jj))) then ; if (k <= nzc(II,jj)) then
+      going(II,jj) = .false.
+      if (active(II,jj)) going(II,jj) = (ks_kappa(II,jj) <= nzc(II,jj))
+      do k=nz_max,2,-1
+        if (.not.going(II,jj)) exit
+        if (going(II,jj) .and. (k >= ks_kappa(II,jj))) then ; if (k <= nzc(II,jj)) then
           if (kappa_out(II,jj,K) > 0.0) then
             ke_kappa(II,jj) = K ; going(II,jj) = .false.
           endif
-        endif ; endif ; enddo
+        endif ; endif
       enddo
-      do II=iis,iie ; if (active(II,jj)) then
+      if (active(II,jj)) then
         if (ke_kappa(II,jj) == nzc(II,jj)) kappa_out(II,jj,nzc(II,jj)+1) = 0.0
-      endif ; enddo
+      endif
 
       ! Determine how long to use this value of kappa (dt_now).
-      do II=iis,iie
-        limit_dt(II,jj) = .false.
-        if (active(II,jj)) then
-          if ((ke_kappa(II,jj) < ks_kappa(II,jj)) .or. (itt==CS%max_KS_it)) then
-            dt_now(II,jj) = dt_rem(II,jj)
-          else
-            ! Limit dt_now so that |k_src(k)-kappa_src(k)| < tol * local_src(k)
-            limit_dt(II,jj) = .true.
-            dt_test(II,jj) = dt_rem(II,jj)
-          endif
+      limit_dt(II,jj) = .false.
+      if (active(II,jj)) then
+        if ((ke_kappa(II,jj) < ks_kappa(II,jj)) .or. (itt==CS%max_KS_it)) then
+          dt_now(II,jj) = dt_rem(II,jj)
+        else
+          ! Limit dt_now so that |k_src(k)-kappa_src(k)| < tol * local_src(k)
+          limit_dt(II,jj) = .true.
+          dt_test(II,jj) = dt_rem(II,jj)
         endif
-        searching(II,jj) = limit_dt(II,jj)
-      enddo
-      k_lim = 0
-      do II=iis,iie ; if (limit_dt(II,jj)) k_lim = max(k_lim, nzc(II,jj)) ; enddo
-      do K=2,k_lim ; do II=iis,iie ; if (limit_dt(II,jj)) then ; if (K <= nzc(II,jj)) then
-        tol_max(II,jj,K) = kappa_src(II,jj,K) + tol_dksrc * local_src(II,jj,K)
-        tol_min(II,jj,K) = kappa_src(II,jj,K) - tol_dksrc_low * local_src(II,jj,K)
-        tol_chg(II,jj,K) = tol2 * local_src_avg(II,jj,K)
-      endif ; endif ; enddo ; enddo
-      k_lim_seg(iseg,jj) = k_lim
+      endif
+      searching(II,jj) = limit_dt(II,jj)
+      if (limit_dt(II,jj)) k_lim = max(k_lim, nzc(II,jj))
+    enddo
+    do concurrent (K=2:k_lim, jj=1:jje_blk, II=1:iie_blk, limit_dt(II,jj) .and. (K <= nzc(II,jj)))
+      tol_max(II,jj,K) = kappa_src(II,jj,K) + tol_dksrc * local_src(II,jj,K)
+      tol_min(II,jj,K) = kappa_src(II,jj,K) - tol_dksrc_low * local_src(II,jj,K)
+      tol_chg(II,jj,K) = tol2 * local_src_avg(II,jj,K)
     enddo
 
     do itt_dt=1,(CS%max_KS_it+1-itt)/2
@@ -2087,12 +2070,8 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
       ! value of max_KS_it may be unimportant, especially if it is large
       ! enough.
 
-      do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                   DO_LOCALITY(local(iis, iie, II))
-        iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-        do II=iis,iie ; if (searching(II,jj)) then
-          dt_cps(II,jj) = 0.5*dt_test(II,jj)
-        endif ; enddo
+      do concurrent (jj=1:jje_blk, II=1:iie_blk, searching(II,jj))
+        dt_cps(II,jj) = 0.5*dt_test(II,jj)
       enddo
 
       call calculate_projected_state_segment(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
@@ -2100,86 +2079,66 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                    c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, nw, nseg, iie_blk, jje_blk, ks_int=ks_kappa, &
                    ke_int=ke_kappa)
 
-      do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                   DO_LOCALITY(local(iis, iie, K_src_test, any_col, k_lo, k_hi, II, k))
-        iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-        do II=iis,iie
-          going(II,jj) = searching(II,jj)
-          if (searching(II,jj)) then
-            valid_dt(II,jj) = .true.
-            Idtt(II,jj) = 1.0 / dt_test(II,jj)
-          endif
-        enddo
-        k_lo = nz_max+1 ; k_hi = 0
-        do II=iis,iie ; if (going(II,jj)) then
-          k_lo = min(k_lo, max(ks_kappa(II,jj)-1,2)) ; k_hi = max(k_hi, min(ke_kappa(II,jj)+1,nzc(II,jj)))
-        endif ; enddo
-        do K=k_lo,k_hi
-          any_col = .false.
-          do II=iis,iie ; if (going(II,jj)) any_col = .true. ; enddo
-          if (.not.any_col) exit
-          do II=iis,iie
-            if (going(II,jj) .and. (K >= max(ks_kappa(II,jj)-1,2)) .and. (K <= ke_kappa(II,jj)+1)) then
-              if (K <= nzc(II,jj)) then
-                if (N2(II,jj,K) < Ri_crit * S2(II,jj,K)) then ! Equivalent to Ri < Ri_crit.
-                  K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
-                      ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
-                  if (CS%restrictive_tolerance_check) then
-                    if ((K_src_test > min(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt(II,jj)*tol_chg(II,jj,K))) .or. &
-                        (K_src_test < max(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K)))) then
-                      valid_dt(II,jj) = .false. ; going(II,jj) = .false.
-                    endif
-                  else
-                    if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt(II,jj)*tol_chg(II,jj,K))) .or. &
-                        (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K)))) then
-                      valid_dt(II,jj) = .false. ; going(II,jj) = .false.
-                    endif
+      do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K_src_test, K))
+        going(II,jj) = searching(II,jj)
+        if (searching(II,jj)) then
+          valid_dt(II,jj) = .true.
+          Idtt(II,jj) = 1.0 / dt_test(II,jj)
+        endif
+        do K=max(ks_kappa(II,jj)-1,2),min(ke_kappa(II,jj)+1,nzc(II,jj))
+          if (.not.going(II,jj)) exit
+          if (going(II,jj) .and. (K >= max(ks_kappa(II,jj)-1,2)) .and. (K <= ke_kappa(II,jj)+1)) then
+            if (K <= nzc(II,jj)) then
+              if (N2(II,jj,K) < Ri_crit * S2(II,jj,K)) then ! Equivalent to Ri < Ri_crit.
+                K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
+                    ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
+                if (CS%restrictive_tolerance_check) then
+                  if ((K_src_test > min(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt(II,jj)*tol_chg(II,jj,K))) .or. &
+                      (K_src_test < max(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K)))) then
+                    valid_dt(II,jj) = .false. ; going(II,jj) = .false.
                   endif
                 else
-                  if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K))) then
+                  if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt(II,jj)*tol_chg(II,jj,K))) .or. &
+                      (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K)))) then
                     valid_dt(II,jj) = .false. ; going(II,jj) = .false.
                   endif
                 endif
+              else
+                if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K))) then
+                  valid_dt(II,jj) = .false. ; going(II,jj) = .false.
+                endif
               endif
             endif
-          enddo
+          endif
         enddo
 
-        do II=iis,iie ; if (searching(II,jj)) then
+        if (searching(II,jj)) then
           if (valid_dt(II,jj)) then
             searching(II,jj) = .false.
           else
             dt_test(II,jj) = 0.5*dt_test(II,jj)
           endif
-        endif ; enddo
+        endif
       enddo
 
     enddo
 
-    do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                 DO_LOCALITY(local(iis, iie, II))
-      iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-      do II=iis,iie
-        refining(II,jj) = .false.
-        if (limit_dt(II,jj)) then
-          if ((dt_test(II,jj) < dt_rem(II,jj)) .and. valid_dt(II,jj)) then
-            dt_inc(II,jj) = 0.5*dt_test(II,jj)
-            refining(II,jj) = .true.
-          else
-            dt_inc(II,jj) = 0.0
-          endif
+    do concurrent (jj=1:jje_blk, II=1:iie_blk)
+      refining(II,jj) = .false.
+      if (limit_dt(II,jj)) then
+        if ((dt_test(II,jj) < dt_rem(II,jj)) .and. valid_dt(II,jj)) then
+          dt_inc(II,jj) = 0.5*dt_test(II,jj)
+          refining(II,jj) = .true.
+        else
+          dt_inc(II,jj) = 0.0
         endif
-      enddo
+      endif
     enddo
 
     do itt_dt=1,dt_refinements
 
-      do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                   DO_LOCALITY(local(iis, iie, II))
-        iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-        do II=iis,iie ; if (refining(II,jj)) then
-          dt_cps(II,jj) = 0.5*(dt_test(II,jj)+dt_inc(II,jj))
-        endif ; enddo
+      do concurrent (jj=1:jje_blk, II=1:iie_blk, refining(II,jj))
+        dt_cps(II,jj) = 0.5*(dt_test(II,jj)+dt_inc(II,jj))
       enddo
 
       call calculate_projected_state_segment(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
@@ -2187,87 +2146,67 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                    c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, nw, nseg, iie_blk, jje_blk, ks_int=ks_kappa, &
                    ke_int=ke_kappa)
 
-      do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                   DO_LOCALITY(local(iis, iie, K_src_test, any_col, k_lo, k_hi, II, k))
-        iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-        do II=iis,iie
-          going(II,jj) = refining(II,jj)
-          if (refining(II,jj)) then
-            valid_dt(II,jj) = .true.
-            Idtt(II,jj) = 1.0 / (dt_test(II,jj)+dt_inc(II,jj))
-          endif
-        enddo
-        k_lo = nz_max+1 ; k_hi = 0
-        do II=iis,iie ; if (going(II,jj)) then
-          k_lo = min(k_lo, max(ks_kappa(II,jj)-1,2)) ; k_hi = max(k_hi, min(ke_kappa(II,jj)+1,nzc(II,jj)))
-        endif ; enddo
-        do K=k_lo,k_hi
-          any_col = .false.
-          do II=iis,iie ; if (going(II,jj)) any_col = .true. ; enddo
-          if (.not.any_col) exit
-          do II=iis,iie
-            if (going(II,jj) .and. (K >= max(ks_kappa(II,jj)-1,2)) .and. (K <= ke_kappa(II,jj)+1)) then
-              if (K <= nzc(II,jj)) then
-                if (N2(II,jj,K) < Ri_crit * S2(II,jj,K)) then ! Equivalent to Ri < Ri_crit.
-                  K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
-                      ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
-                  if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt(II,jj)*tol_chg(II,jj,K))) .or. &
-                      (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K)))) then
-                    valid_dt(II,jj) = .false. ; going(II,jj) = .false.
-                  endif
-                else
-                  if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K))) then
-                    valid_dt(II,jj) = .false. ; going(II,jj) = .false.
-                  endif
+      do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K_src_test, K))
+        going(II,jj) = refining(II,jj)
+        if (refining(II,jj)) then
+          valid_dt(II,jj) = .true.
+          Idtt(II,jj) = 1.0 / (dt_test(II,jj)+dt_inc(II,jj))
+        endif
+        do K=max(ks_kappa(II,jj)-1,2),min(ke_kappa(II,jj)+1,nzc(II,jj))
+          if (.not.going(II,jj)) exit
+          if (going(II,jj) .and. (K >= max(ks_kappa(II,jj)-1,2)) .and. (K <= ke_kappa(II,jj)+1)) then
+            if (K <= nzc(II,jj)) then
+              if (N2(II,jj,K) < Ri_crit * S2(II,jj,K)) then ! Equivalent to Ri < Ri_crit.
+                K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
+                    ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
+                if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt(II,jj)*tol_chg(II,jj,K))) .or. &
+                    (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K)))) then
+                  valid_dt(II,jj) = .false. ; going(II,jj) = .false.
+                endif
+              else
+                if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K))) then
+                  valid_dt(II,jj) = .false. ; going(II,jj) = .false.
                 endif
               endif
             endif
-          enddo
+          endif
         enddo
 
-        do II=iis,iie ; if (refining(II,jj)) then
+        if (refining(II,jj)) then
           if (valid_dt(II,jj)) dt_test(II,jj) = dt_test(II,jj) + dt_inc(II,jj)
           dt_inc(II,jj) = 0.5*dt_inc(II,jj)
-        endif ; enddo
+        endif
       enddo
 
     enddo
 
-    do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                 DO_LOCALITY(local(iis, iie, k_hi, k_lim, k_mix, II, k))
-      iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-      k_lim = k_lim_seg(iseg,jj)
-      do II=iis,iie ; if (limit_dt(II,jj)) then
-        dt_now(II,jj) = min(dt_test(II,jj)*(1.0+CS%kappa_tol_err)+dt_inc(II,jj), dt_rem(II,jj))
-      endif ; enddo
-      do K=2,k_lim ; do II=iis,iie ; if (limit_dt(II,jj)) then ; if (K <= nzc(II,jj)) then
-        local_src_avg(II,jj,K) = local_src_avg(II,jj,K) + dt_now(II,jj) * local_src(II,jj,K)
-      endif ; endif ; enddo ; enddo
+    do concurrent (jj=1:jje_blk, II=1:iie_blk, limit_dt(II,jj))
+      dt_now(II,jj) = min(dt_test(II,jj)*(1.0+CS%kappa_tol_err)+dt_inc(II,jj), dt_rem(II,jj))
+    enddo
+    do concurrent (K=2:k_lim, jj=1:jje_blk, II=1:iie_blk, limit_dt(II,jj) .and. (K <= nzc(II,jj)))
+      local_src_avg(II,jj,K) = local_src_avg(II,jj,K) + dt_now(II,jj) * local_src(II,jj,K)
+    enddo
 
-      ! The state has already been projected forward. Now find new values of kappa.
+    ! The state has already been projected forward. Now find new values of kappa.
 
-      k_mix = 0
-      do II=iis,iie
-        mixing(II,jj) = .false.
-        if (active(II,jj)) mixing(II,jj) = .not.(ke_kappa(II,jj) < ks_kappa(II,jj))
-        if (mixing(II,jj)) k_mix = max(k_mix, nzc(II,jj)+1)
-      enddo
+    k_mix = 0 ; k_hi = 0
+    do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(reduce(max: k_mix)) DO_LOCALITY(reduce(max: k_hi))
+      mixing(II,jj) = .false.
+      if (active(II,jj)) mixing(II,jj) = .not.(ke_kappa(II,jj) < ks_kappa(II,jj))
+      if (mixing(II,jj)) k_mix = max(k_mix, nzc(II,jj)+1)
 
       ! There is no mixing now in the columns without any nonzero kappa, and will not be again.
-      k_hi = 0
-      do II=iis,iie ; if (active(II,jj) .and. .not.mixing(II,jj)) then
+      if (active(II,jj) .and. .not.mixing(II,jj)) then
         dt_wt(II,jj) = dt_rem(II,jj) / dt ; dt_rem(II,jj) = 0.0
         k_hi = max(k_hi, nzc(II,jj)+1)
-      endif ; enddo
-      do K=1,k_hi ; do II=iis,iie
-        if (active(II,jj) .and. .not.mixing(II,jj)) then ; if (K <= nzc(II,jj)+1) then
-          kappa_mid(II,jj,K) = 0.0
-          ! This would be here but does nothing.
-          ! kappa_avg(K) = kappa_avg(K) + kappa_mid(K)*dt_wt
-          tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_wt(II,jj)*tke(II,jj,K)
-        endif ; endif
-      enddo ; enddo
-      k_mix_seg(iseg,jj) = k_mix
+      endif
+    enddo
+    do concurrent (K=1:k_hi, jj=1:jje_blk, II=1:iie_blk, &
+                   active(II,jj) .and. .not.mixing(II,jj) .and. (K <= nzc(II,jj)+1))
+      kappa_mid(II,jj,K) = 0.0
+      ! This would be here but does nothing.
+      ! kappa_avg(K) = kappa_avg(K) + kappa_mid(K)*dt_wt
+      tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_wt(II,jj)*tke(II,jj,K)
     enddo
 
 
@@ -2276,13 +2215,8 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                  c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, nw, nseg, iie_blk, jje_blk, ks_int=ks_kappa, &
                  ke_int=ke_kappa)
 
-    do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                 DO_LOCALITY(local(iis, iie, k_mix, II, k))
-      iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-      k_mix = k_mix_seg(iseg,jj)
-      do K=1,k_mix ; do II=iis,iie ; if (mixing(II,jj)) then ; if (K <= nzc(II,jj)+1) then
-        K_Q_tmp(II,jj,K) = K_Q(II,jj,K)
-      endif ; endif ; enddo ; enddo
+    do concurrent (K=1:k_mix, jj=1:jje_blk, II=1:iie_blk, mixing(II,jj) .and. (K <= nzc(II,jj)+1))
+      K_Q_tmp(II,jj,K) = K_Q(II,jj,K)
     enddo
 
     call find_kappa_tke_segment(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
@@ -2291,18 +2225,15 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                 ks_kap_prev, ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, &
                 check_Newton, iterating, going, nib, njb, nw, nseg, iie_blk, jje_blk)
 
-    do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                 DO_LOCALITY(local(iis, iie, k_mix, II, k))
-      iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-      k_mix = k_mix_seg(iseg,jj)
-      do II=iis,iie ; if (mixing(II,jj)) then
+    do concurrent (jj=1:jje_blk) DO_LOCALITY(local(K))
+      do concurrent (II=1:iie_blk, mixing(II,jj))
         ks_kappa(II,jj) = GV%ke+1 ; ke_kappa(II,jj) = 0
-      endif ; enddo
-      do K=1,k_mix ; do II=iis,iie ; if (mixing(II,jj)) then ; if (K <= nzc(II,jj)+1) then
+      enddo
+      do K=1,k_mix ; do concurrent (II=1:iie_blk, mixing(II,jj)) ; if (K <= nzc(II,jj)+1) then
         kappa_mid(II,jj,K) = 0.5*(kappa_out(II,jj,K) + kappa_pred(II,jj,K))
         if ((kappa_mid(II,jj,K) > 0.0) .and. (K<ks_kappa(II,jj))) ks_kappa(II,jj) = K
         if (kappa_mid(II,jj,K) > 0.0) ke_kappa(II,jj) = K
-      endif ; endif ; enddo ; enddo
+      endif ; enddo ; enddo
     enddo
 
     call calculate_projected_state_segment(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
@@ -2316,39 +2247,32 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                 ks_kap_prev, ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, &
                 check_Newton, iterating, going, nib, njb, nw, nseg, iie_blk, jje_blk)
 
-    do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                 DO_LOCALITY(local(iis, iie, k_mix, II, k))
-      iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-      k_mix = k_mix_seg(iseg,jj)
-      do II=iis,iie ; if (mixing(II,jj)) then
-        dt_wt(II,jj) = dt_now(II,jj) / dt ; dt_rem(II,jj) = dt_rem(II,jj) - dt_now(II,jj)
-      endif ; enddo
-      do K=1,k_mix ; do II=iis,iie ; if (mixing(II,jj)) then ; if (K <= nzc(II,jj)+1) then
-        kappa_mid(II,jj,K) = 0.5*(kappa_out(II,jj,K) + kappa_pred(II,jj,K))
-        kappa_avg(II,jj,K) = kappa_avg(II,jj,K) + kappa_mid(II,jj,K)*dt_wt(II,jj)
-        tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_wt(II,jj)*0.5*(tke_pred(II,jj,K) + tke(II,jj,K))
-        N2_mean(II,jj,K) = N2_mean(II,jj,K) + dt_wt(II,jj)*N2(II,jj,K)
-        S2_mean(II,jj,K) = S2_mean(II,jj,K) + dt_wt(II,jj)*S2(II,jj,K)
-        kappa(II,jj,K) = kappa_pred(II,jj,K) ! First guess for the next iteration.
-      endif ; endif ; enddo ; enddo
+    do concurrent (jj=1:jje_blk, II=1:iie_blk, mixing(II,jj))
+      dt_wt(II,jj) = dt_now(II,jj) / dt ; dt_rem(II,jj) = dt_rem(II,jj) - dt_now(II,jj)
+    enddo
+    do concurrent (K=1:k_mix, jj=1:jje_blk, II=1:iie_blk, mixing(II,jj) .and. (K <= nzc(II,jj)+1))
+      kappa_mid(II,jj,K) = 0.5*(kappa_out(II,jj,K) + kappa_pred(II,jj,K))
+      kappa_avg(II,jj,K) = kappa_avg(II,jj,K) + kappa_mid(II,jj,K)*dt_wt(II,jj)
+      tke_avg(II,jj,K) = tke_avg(II,jj,K) + dt_wt(II,jj)*0.5*(tke_pred(II,jj,K) + tke(II,jj,K))
+      N2_mean(II,jj,K) = N2_mean(II,jj,K) + dt_wt(II,jj)*N2(II,jj,K)
+      S2_mean(II,jj,K) = S2_mean(II,jj,K) + dt_wt(II,jj)*S2(II,jj,K)
+      kappa(II,jj,K) = kappa_pred(II,jj,K) ! First guess for the next iteration.
+    enddo
 
-      ! Update the values of u, v, T, Sal, N2, and S2 for the next iteration.
-      do II=iis,iie
-        use_col(II,jj) = .false.
-        if (active(II,jj)) use_col(II,jj) = (dt_rem(II,jj) > 0.0)
-      enddo
+    ! Update the values of u, v, T, Sal, N2, and S2 for the next iteration.
+    do concurrent (jj=1:jje_blk, II=1:iie_blk)
+      use_col(II,jj) = .false.
+      if (active(II,jj)) use_col(II,jj) = (dt_rem(II,jj) > 0.0)
     enddo
 
     call calculate_projected_state_segment(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
                  dbuoy_dT, dbuoy_dS, CS%vel_underflow, u, v, T, Sal, N2, S2, use_col, &
                  c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, nw, nseg, iie_blk, jje_blk)
 
-    do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                 DO_LOCALITY(local(iis, iie, II))
-      iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-      do II=iis,iie ; if (active(II,jj)) then
+    do concurrent (jj=1:jje_blk, II=1:iie_blk)
+      if (active(II,jj)) then
         if (dt_rem(II,jj) <= 0.0) active(II,jj) = .false.
-      endif ; enddo
+      endif
     enddo
   enddo ! end itt loop
 
