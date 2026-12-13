@@ -1880,33 +1880,33 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
   tol2 = 2.0*CS%kappa_tol_err
   dt_refinements = 5 ! Selected so that 1/2^dt_refinements < 1-tol_dksrc_low
 
-  do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-               DO_LOCALITY(local(iis, iie, Norm, wt_a, wt_b, nz_max, nz, II, k))
-    iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-    nz_max = 0
-    do II=iis,iie
-      active(II,jj) = do_col(II,jj)
-      if (do_col(II,jj)) nz_max = max(nz_max, nzc(II,jj))
-    enddo
+  nz_max = 0
+  do concurrent (jj=1:jje_blk, ii=1:iie_blk) DO_LOCALITY(reduce(max:nz_max))
+    active(II,jj) = do_col(II,jj)
+    if (do_col(II,jj)) nz_max = max(nz_max, nzc(II,jj))
+  enddo
 
-    ! Set up Idz as the inverse of layer thicknesses.
-    do k=1,nz_max ; do II=iis,iie ; if (do_col(II,jj)) then ; if (k <= nzc(II,jj)) then
-      Idz(II,jj,k) = 1.0 / dz_lay(II,jj,k)
-    endif ; endif ; enddo ; enddo
+  ! Set up Idz as the inverse of layer thicknesses.
+  do concurrent (k=1:nz_max, jj=1:jje_blk, II=1:iie_blk, do_col(II,jj)) ; if (k <= nzc(II,jj)) then
+    Idz(II,jj,k) = 1.0 / dz_lay(II,jj,k)
+  endif ; enddo
 
-    do II=iis,iie ; if (do_col(II,jj)) then
+  do concurrent (jj=1:jje_blk) DO_LOCALITY(local(K))
+    do concurrent (II=1:iie_blk, do_col(II,jj))
       dist_from_top(II,jj,1) = 0.0 ; h_from_top(II,jj,1) = 0.0
-    endif ; enddo
-    do K=2,nz_max ; do II=iis,iie ; if (do_col(II,jj)) then ; if (K <= nzc(II,jj)) then
+    enddo
+    do K=2,nz_max ; do concurrent (II=1:iie_blk, do_col(II,jj)) ; if (K <= nzc(II,jj)) then
       dist_from_top(II,jj,K) = dist_from_top(II,jj,K-1) + dz_lay(II,jj,K-1)
       h_from_top(II,jj,K) = h_from_top(II,jj,K-1) + hlay(II,jj,K-1)
-    endif ; endif ; enddo ; enddo
+    endif ; enddo ; enddo
+  enddo
 
-    ! Find the inverse of the squared distances from the boundaries.
-    do II=iis,iie ; if (do_col(II,jj)) then
+  ! Find the inverse of the squared distances from the boundaries.
+  do concurrent (jj=1:jje_blk) DO_LOCALITY(local(K))
+    do concurrent (II=1:iie_blk, do_col(II,jj))
       dist_from_bot(II,jj) = 0.0 ; h_from_bot(II,jj) = 0.0
-    endif ; enddo
-    do K=nz_max,2,-1 ; do II=iis,iie ; if (do_col(II,jj)) then ; if (K <= nzc(II,jj)) then
+    enddo
+    do K=nz_max,2,-1 ; do concurrent (II=1:iie_blk, do_col(II,jj)) ; if (K <= nzc(II,jj)) then
       dist_from_bot(II,jj) = dist_from_bot(II,jj) + dz_lay(II,jj,K)
       h_from_bot(II,jj) = h_from_bot(II,jj) + hlay(II,jj,K)
       ! Find the inverse of the squared distances from the boundaries,
@@ -1916,19 +1916,22 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                             (h_from_top(II,jj,K) * h_from_bot(II,jj)))
       ! reduce the distance by a factor of "lz_rescale"
       I_L2_bdry(II,jj,K) = I_lz_rescale_sqr*I_L2_bdry(II,jj,K)
-    endif ; endif ; enddo ; enddo
+    endif ; enddo ; enddo
+  enddo
 
-    ! This uses half the harmonic mean of thicknesses to provide two estimates
-    ! of the boundary between cells, and the inverse of the harmonic mean to
-    ! weight the two estimates.  The net effect is that interfaces around thin
-    ! layers have thin cells, and the total thickness adds up properly.
-    ! The top- and bottom- interfaces have zero thickness, consistent with
-    ! adding additional zero thickness layers.
-    do II=iis,iie ; if (do_col(II,jj)) then
+  ! This uses half the harmonic mean of thicknesses to provide two estimates
+  ! of the boundary between cells, and the inverse of the harmonic mean to
+  ! weight the two estimates.  The net effect is that interfaces around thin
+  ! layers have thin cells, and the total thickness adds up properly.
+  ! The top- and bottom- interfaces have zero thickness, consistent with
+  ! adding additional zero thickness layers.
+  do concurrent (jj=1:jje_blk) DO_LOCALITY(local(K))
+    do concurrent (II=1:iie_blk, do_col(II,jj))
       h_Int(II,jj,1) = 0.0 ; h_Int(II,jj,2) = hlay(II,jj,1)
       dz_Int(II,jj,1) = 0.0 ; dz_Int(II,jj,2) = dz_lay(II,jj,1)
-    endif ; enddo
-    do K=2,nz_max-1 ; do II=iis,iie ; if (do_col(II,jj)) then ; if (K <= nzc(II,jj)-1) then
+    enddo
+    do K=2,nz_max-1 ; do concurrent (II=1:iie_blk, do_col(II,jj)) &
+                                    DO_LOCALITY(local(Norm, wt_a, wt_b)) ; if (K <= nzc(II,jj)-1) then
       Norm = 1.0 / (hlay(II,jj,K)*(hlay(II,jj,K-1)+hlay(II,jj,K+1)) + 2.0*hlay(II,jj,K-1)*hlay(II,jj,K+1))
       wt_a = ((hlay(II,jj,K)+hlay(II,jj,K+1)) * hlay(II,jj,K-1)) * Norm
       wt_b = ((hlay(II,jj,K-1)+hlay(II,jj,K)) * hlay(II,jj,K+1)) * Norm
@@ -1936,39 +1939,41 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
       h_Int(II,jj,K+1) = hlay(II,jj,K) * wt_b
       dz_Int(II,jj,K) = dz_Int(II,jj,K) + dz_lay(II,jj,K) * wt_a
       dz_Int(II,jj,K+1) = dz_lay(II,jj,K) * wt_b
-    endif ; endif ; enddo ; enddo
-    do II=iis,iie ; if (do_col(II,jj)) then
+    endif ; enddo ; enddo
+    do concurrent (II=1:iie_blk, do_col(II,jj)) DO_LOCALITY(local(nz))
       nz = nzc(II,jj)
       h_Int(II,jj,nz) = h_Int(II,jj,nz) + hlay(II,jj,nz) ; h_Int(II,jj,nz+1) = 0.0
       dz_Int(II,jj,nz) = dz_Int(II,jj,nz) + dz_lay(II,jj,nz) ; dz_Int(II,jj,nz+1) = 0.0
-    endif ; enddo
+    enddo
+  enddo
 
-    if (GV%Boussinesq) then
-      do K=1,nz_max+1 ; do II=iis,iie ; if (do_col(II,jj)) then ; if (K <= nzc(II,jj)+1) then
-        dz_h_Int(II,jj,K) = GV%H_to_Z
-      endif ; endif ; enddo ; enddo
-    else
-      ! Find an effective average specific volume around an interface.
-      do K=1,nz_max+1 ; do II=iis,iie ; if (do_col(II,jj)) then ; if (K <= nzc(II,jj)+1) then
-        dz_h_Int(II,jj,K) = 0.0
-      endif ; endif ; enddo ; enddo
-      do II=iis,iie ; if (do_col(II,jj)) then
+  if (GV%Boussinesq) then
+    do concurrent (K=1:nz_max+1, jj=1:jje_blk, II=1:iie_blk, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
+      dz_h_Int(II,jj,K) = GV%H_to_Z
+    endif ; enddo
+  else
+    ! Find an effective average specific volume around an interface.
+    do concurrent (K=1:nz_max+1, jj=1:jje_blk, II=1:iie_blk, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
+      dz_h_Int(II,jj,K) = 0.0
+    endif ; enddo
+    do concurrent (jj=1:jje_blk) DO_LOCALITY(local(K))
+      do concurrent (II=1:iie_blk, do_col(II,jj))
         if (hlay(II,jj,1) > 0.0) dz_h_Int(II,jj,1) = dz_lay(II,jj,1) / hlay(II,jj,1)
-      endif ; enddo
-      do K=2,nz_max+1 ; do II=iis,iie ; if (do_col(II,jj)) then ; if (K <= nzc(II,jj)+1) then
+      enddo
+      do K=2,nz_max+1 ; do concurrent (II=1:iie_blk, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
         if (h_Int(II,jj,K) > 0.0) then
           dz_h_Int(II,jj,K) = dz_Int(II,jj,K) / h_Int(II,jj,K)
         else
           dz_h_Int(II,jj,K) = dz_h_Int(II,jj,K-1)
         endif
-      endif ; endif ; enddo ; enddo
-    endif
+      endif ; enddo ; enddo
+    enddo
+  endif
 
-    ! This call just calculates N2 and S2.
-    do II=iis,iie ; if (do_col(II,jj)) then
-      dt_cps(II,jj) = 0.0
-    endif ; enddo
-    nz_max_seg(iseg,jj) = nz_max
+  ! This call just calculates N2 and S2.
+  do concurrent (jj=1:jje_blk, II=1:iie_blk, do_col(II,jj))
+    dt_cps(II,jj) = 0.0
+    nz_max_seg(II,jj) = nz_max
   enddo
 
   call calculate_projected_state_segment(kappa, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, dbuoy_dT, dbuoy_dS, &
@@ -1976,9 +1981,8 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                    GV, US, nib, njb, nw, nseg, iie_blk, jje_blk)
 
   do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-               DO_LOCALITY(local(iis, iie, nz_max, II, k))
+               DO_LOCALITY(local(iis, iie, II, k))
     iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-    nz_max = nz_max_seg(iseg,jj)
     do K=1,nz_max+1 ; do II=iis,iie ; if (do_col(II,jj)) then ; if (K <= nzc(II,jj)+1) then
       N2_init(II,jj,K) = N2(II,jj,K)
       S2_init(II,jj,K) = S2(II,jj,K)
@@ -2016,9 +2020,8 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                 going, nib, njb, nw, nseg, iie_blk, jje_blk, kappa_src=kappa_src, local_src=local_src)
 
     do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                 DO_LOCALITY(local(iis, iie, any_col, nz_max, k_hi, k_lim, II, k))
+                 DO_LOCALITY(local(iis, iie, any_col, k_hi, k_lim, II, k))
       iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-      nz_max = nz_max_seg(iseg,jj)
       ! Determine the range of non-zero values of kappa_out.
       do II=iis,iie
         going(II,jj) = active(II,jj)
@@ -2103,9 +2106,8 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                    ke_int=ke_kappa)
 
       do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                   DO_LOCALITY(local(iis, iie, K_src_test, any_col, nz_max, k_lo, k_hi, II, k))
+                   DO_LOCALITY(local(iis, iie, K_src_test, any_col, k_lo, k_hi, II, k))
         iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-        nz_max = nz_max_seg(iseg,jj)
         do II=iis,iie
           going(II,jj) = searching(II,jj)
           if (searching(II,jj)) then
@@ -2191,9 +2193,8 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
                    ke_int=ke_kappa)
 
       do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-                   DO_LOCALITY(local(iis, iie, K_src_test, any_col, nz_max, k_lo, k_hi, II, k))
+                   DO_LOCALITY(local(iis, iie, K_src_test, any_col, k_lo, k_hi, II, k))
         iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
-        nz_max = nz_max_seg(iseg,jj)
         do II=iis,iie
           going(II,jj) = refining(II,jj)
           if (refining(II,jj)) then
@@ -2359,9 +2360,9 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
 end subroutine kappa_shear_segment
 
 !> This subroutine calculates the velocities, temperatures and salinities that the water columns
-!! of a block will have after mixing for dt with diffusivities kappa, working through the levels of all
-!! of the columns of a segment together, in a single loop over the segments of the rows of the block that
-!! is offloaded to GPUs.  It also calculates the projected buoyancy frequency and shear.
+!! of a block will have after mixing for dt with diffusivities kappa, working through the levels of
+!! the columns of each row together, in loops over the rows and columns of the block that are
+!! offloaded to GPUs.  It also calculates the projected buoyancy frequency and shear.
 subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc, dz, I_dz_int, &
                      dbuoy_dT, dbuoy_dS, vel_under, u, v, T, Sal, N2, S2, use_col, c1, a_b, d1, ks, ke, &
                      GV, US, nib, njb, nw, nseg, iie_blk, jje_blk, ks_int, ke_int)
@@ -2439,37 +2440,35 @@ subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc, dz,
   integer :: kt_max  ! The largest value of ke of the columns with a tridiagonal solver
   integer :: nz_copy ! The largest number of layers of the columns that are copied without mixing
   integer :: II, k, kb, nz
-  integer :: iis, iie ! The first and last block-local i-indices of a segment
-  integer :: jj, iseg  ! The block-local j-index of a row and the index of a segment of it
+  integer :: jj ! The block-local j-index of a row
 
-  do concurrent( jj=1:jje_blk, iseg=1:nseg ) &
-               DO_LOCALITY(local(iis, iie, II, k, kb, nz, k_min, k_max, kt_min, kt_max, nz_copy, a_a, b1, b1nz_0)) &
-               & DO_LOCALITY(local(bd1))
-    iis = (iseg-1)*nw + 1 ; iie = min(iseg*nw, iie_blk)
+  ! Find the range of layers worked on in each column.  A column that is not worked on gets ks > ke.
+  do concurrent (jj=1:jje_blk, II=1:iie_blk)
+    ks(II,jj) = 1 ; ke(II,jj) = 0
+    if (use_col(II,jj)) then
+      ke(II,jj) = nzc(II,jj)
+      if (present(ks_int)) ks(II,jj) = max(ks_int(II,jj)-1,1)
+      if (present(ke_int)) ke(II,jj) = min(ke_int(II,jj),nzc(II,jj))
+    endif
+  enddo
 
-    ! Find the range of layers worked on in each column.  A column that is not worked on gets ks > ke.
-    k_min = GV%ke+1 ; k_max = 0 ; kt_min = GV%ke+1 ; kt_max = 0 ; nz_copy = 0
-    do II=iis,iie
-      ks(II,jj) = 1 ; ke(II,jj) = 0
-      if (use_col(II,jj)) then
-        ke(II,jj) = nzc(II,jj)
-        if (present(ks_int)) ks(II,jj) = max(ks_int(II,jj)-1,1)
-        if (present(ke_int)) ke(II,jj) = min(ke_int(II,jj),nzc(II,jj))
-        if (ks(II,jj) <= ke(II,jj)) then
-          k_min = min(k_min, ks(II,jj)) ; k_max = max(k_max, ke(II,jj))
-          if (dt(II,jj) > 0.0) then
-            kt_min = min(kt_min, ks(II,jj)) ; kt_max = max(kt_max, ke(II,jj))
-          else
-            nz_copy = max(nz_copy, nzc(II,jj))
-          endif
-        endif
-      endif
-    enddo
+  ! Find the range of layers worked on by any column of the block.
+  k_min = GV%ke+1 ; k_max = 0 ; kt_min = GV%ke+1 ; kt_max = 0 ; nz_copy = 0
+  do concurrent (jj=1:jje_blk, II=1:iie_blk, ks(II,jj) <= ke(II,jj)) &
+               DO_LOCALITY(reduce(min: k_min, kt_min)) DO_LOCALITY(reduce(max: k_max, kt_max, nz_copy))
+    k_min = min(k_min, ks(II,jj)) ; k_max = max(k_max, ke(II,jj))
+    if (dt(II,jj) > 0.0) then
+      kt_min = min(kt_min, ks(II,jj)) ; kt_max = max(kt_max, ke(II,jj))
+    else
+      nz_copy = max(nz_copy, nzc(II,jj))
+    endif
+  enddo
 
+  do concurrent (jj=1:jje_blk) DO_LOCALITY(local(K))
     ! The next three loops index each column at its own first or last level, so a vector version would need gathers
     ! and scatters that cost more than running the columns one at a time.
     !DIR$ NOVECTOR
-    do II=iis,iie ; if (ks(II,jj) <= ke(II,jj)) then ; if (dt(II,jj) > 0.0) then
+    do concurrent (II=1:iie_blk, (ks(II,jj) <= ke(II,jj)) .and. (dt(II,jj) > 0.0)) DO_LOCALITY(local(k, b1))
       k = ks(II,jj)
       a_b(II,jj) = dt(II,jj)*(kappa(II,jj,k+1)*I_dz_int(II,jj,k+1))
       b1 = 1.0 / (dz(II,jj,k) + a_b(II,jj))
@@ -2477,9 +2476,10 @@ subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc, dz,
 
       u(II,jj,k) = (b1 * dz(II,jj,k))*u0(II,jj,k) ; v(II,jj,k) = (b1 * dz(II,jj,k))*v0(II,jj,k)
       T(II,jj,k) = (b1 * dz(II,jj,k))*T0(II,jj,k) ; Sal(II,jj,k) = (b1 * dz(II,jj,k))*S0(II,jj,k)
-    endif ; endif ; enddo
-    do K=kt_min+1,kt_max-1 ; do II=iis,iie
-      if ((K >= ks(II,jj)+1) .and. (K <= ke(II,jj)-1)) then ; if (dt(II,jj) > 0.0) then
+    enddo
+    do K=kt_min+1,kt_max-1
+      do concurrent (II=1:iie_blk, ((K >= ks(II,jj)+1) .and. (K <= ke(II,jj)-1)) .and. (dt(II,jj) > 0.0)) &
+                   DO_LOCALITY(local(a_a, b1, bd1))
         a_a = a_b(II,jj)
         a_b(II,jj) = dt(II,jj)*(kappa(II,jj,K+1)*I_dz_int(II,jj,K+1))
         bd1 = dz(II,jj,k) + d1(II,jj)*a_a
@@ -2490,10 +2490,11 @@ subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc, dz,
         v(II,jj,k) = b1 * (dz(II,jj,k)*v0(II,jj,k) + a_a*v(II,jj,k-1))
         T(II,jj,k) = b1 * (dz(II,jj,k)*T0(II,jj,k) + a_a*T(II,jj,k-1))
         Sal(II,jj,k) = b1 * (dz(II,jj,k)*S0(II,jj,k) + a_a*Sal(II,jj,k-1))
-      endif ; endif
-    enddo ; enddo
+      enddo
+    enddo
     !DIR$ NOVECTOR
-    do II=iis,iie ; if (ks(II,jj) <= ke(II,jj)) then ; if (dt(II,jj) > 0.0) then
+    do concurrent (II=1:iie_blk, (ks(II,jj) <= ke(II,jj)) .and. (dt(II,jj) > 0.0)) &
+                 DO_LOCALITY(local(kb, nz, a_a, b1, b1nz_0))
       kb = ke(II,jj) ; nz = nzc(II,jj)
       !   T and S have insulating boundary conditions, u & v use no-slip
       ! bottom boundary conditions at the solid bottom.
@@ -2517,31 +2518,31 @@ subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc, dz,
       v(II,jj,kb) = b1nz_0 * (dz(II,jj,kb)*v0(II,jj,kb) + a_a*v(II,jj,kb-1))
       if (abs(u(II,jj,kb)) < vel_under) u(II,jj,kb) = 0.0
       if (abs(v(II,jj,kb)) < vel_under) v(II,jj,kb) = 0.0
-    endif ; endif ; enddo
-    do k=kt_max-1,kt_min,-1 ; do II=iis,iie
-      if ((k >= ks(II,jj)) .and. (k <= ke(II,jj)-1)) then ; if (dt(II,jj) > 0.0) then
+    enddo
+    do k=kt_max-1,kt_min,-1
+      do concurrent (II=1:iie_blk, ((k >= ks(II,jj)) .and. (k <= ke(II,jj)-1)) .and. (dt(II,jj) > 0.0))
         u(II,jj,k) = u(II,jj,k) + c1(II,jj,k+1)*u(II,jj,k+1)
         v(II,jj,k) = v(II,jj,k) + c1(II,jj,k+1)*v(II,jj,k+1)
         if (abs(u(II,jj,k)) < vel_under) u(II,jj,k) = 0.0
         if (abs(v(II,jj,k)) < vel_under) v(II,jj,k) = 0.0
         T(II,jj,k) = T(II,jj,k) + c1(II,jj,k+1)*T(II,jj,k+1)
         Sal(II,jj,k) = Sal(II,jj,k) + c1(II,jj,k+1)*Sal(II,jj,k+1)
-      endif ; endif
-    enddo ; enddo
+      enddo
+    enddo
 
     ! Columns with dt <= 0.0 are copied without mixing.
-    do k=1,nz_copy ; do II=iis,iie
-      if (ks(II,jj) <= ke(II,jj)) then ; if (k <= nzc(II,jj)) then ; if (.not.(dt(II,jj) > 0.0)) then
+    do k=1,nz_copy
+      do concurrent (II=1:iie_blk, (ks(II,jj) <= ke(II,jj)) .and. (k <= nzc(II,jj)) .and. (.not.(dt(II,jj) > 0.0)))
         u(II,jj,k) = u0(II,jj,k) ; v(II,jj,k) = v0(II,jj,k)
         T(II,jj,k) = T0(II,jj,k) ; Sal(II,jj,k) = S0(II,jj,k)
         if (abs(u(II,jj,k)) < vel_under) u(II,jj,k) = 0.0
         if (abs(v(II,jj,k)) < vel_under) v(II,jj,k) = 0.0
-      endif ; endif ; endif
-    enddo ; enddo
+      enddo
+    enddo
 
     ! Store the squared shear and the buoyancy frequency at interfaces
     !DIR$ NOVECTOR
-    do II=iis,iie ; if (ks(II,jj) <= ke(II,jj)) then
+    do concurrent (II=1:iie_blk, ks(II,jj) <= ke(II,jj)) DO_LOCALITY(local(k, kb, nz))
       k = ks(II,jj) ; kb = ke(II,jj) ; nz = nzc(II,jj)
       S2(II,jj,1) = 0.0 ; S2(II,jj,nz+1) = 0.0
       if (k > 1) &
@@ -2559,14 +2560,16 @@ subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc, dz,
         N2(II,jj,kb+1) = max(0.0, I_dz_int(II,jj,kb+1) * &
           (dbuoy_dT(II,jj,kb+1) * (T(II,jj,kb)-T0(II,jj,kb+1)) + &
            dbuoy_dS(II,jj,kb+1) * (Sal(II,jj,kb)-S0(II,jj,kb+1))))
-    endif ; enddo
-    do K=k_min+1,k_max ; do II=iis,iie ; if ((K >= ks(II,jj)+1) .and. (K <= ke(II,jj))) then
-      S2(II,jj,K) = (((u(II,jj,k)-u(II,jj,k-1))**2) + ((v(II,jj,k)-v(II,jj,k-1))**2)) * &
-                    (US%L_to_Z*I_dz_int(II,jj,K))**2
-      N2(II,jj,K) = max(0.0, I_dz_int(II,jj,K) * &
-        (dbuoy_dT(II,jj,K) * (T(II,jj,k-1)-T(II,jj,k)) + dbuoy_dS(II,jj,K) * (Sal(II,jj,k-1)-Sal(II,jj,k))))
-    endif ; enddo ; enddo
-  enddo ! end of the loop over segments of rows
+    enddo
+    do K=k_min+1,k_max
+      do concurrent (II=1:iie_blk, (K >= ks(II,jj)+1) .and. (K <= ke(II,jj)))
+        S2(II,jj,K) = (((u(II,jj,k)-u(II,jj,k-1))**2) + ((v(II,jj,k)-v(II,jj,k-1))**2)) * &
+                      (US%L_to_Z*I_dz_int(II,jj,K))**2
+        N2(II,jj,K) = max(0.0, I_dz_int(II,jj,K) * &
+          (dbuoy_dT(II,jj,K) * (T(II,jj,k-1)-T(II,jj,k)) + dbuoy_dS(II,jj,K) * (Sal(II,jj,k-1)-Sal(II,jj,k))))
+      enddo
+    enddo
+  enddo ! end of the loop over rows
 end subroutine calculate_projected_state_segment
 
 !> This subroutine calculates new, consistent estimates of TKE and kappa for the columns of a block, in a
