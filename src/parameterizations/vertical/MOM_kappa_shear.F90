@@ -218,10 +218,11 @@ subroutine Calculate_kappa_shear(u_in, v_in, h, tv, p_surf, kappa_io, tke_io, &
     nzc_2d             ! The number of interfaces in the column after massless layers
                     ! have been merged into nearby massive layers.
 
-  real, dimension(SZK_(GV)+1) :: &
-    a1_col, &   ! a1 is the coupling between adjacent interfaces in the TKE,
+  real, dimension(merge(G%iec-G%isc+1, CS%niblock, CS%niblock==0), &
+                  merge(G%jec-G%jsc+1, CS%njblock, CS%njblock==0), SZK_(GV)+1) :: &
+    a1, &       ! a1 is the coupling between adjacent interfaces in the TKE,
                 ! velocity, and density equations [H ~> m or kg m-2]
-    c1_col      ! c1 is used in the tridiagonal (and similar) solvers [nondim].
+    c1          ! c1 is used in the tridiagonal (and similar) solvers [nondim].
   real, dimension(merge(G%iec-G%isc+1, CS%niblock, CS%niblock==0), &
                   merge(G%jec-G%jsc+1, CS%njblock, CS%njblock==0), SZK_(GV)) :: &
     dz_3d, &    ! Vertical distance between interface heights [Z ~> m], block-local.
@@ -289,7 +290,7 @@ subroutine Calculate_kappa_shear(u_in, v_in, h, tv, p_surf, kappa_io, tke_io, &
   !$omp target enter data map(alloc: h_lay, dz_lay, u0xdz, v0xdz, T0xdz, S0xdz, kf, kc, kappa, Idz, &
   !$omp &                            tke, kappa_avg, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
   !$omp &                            dbuoy_dT, dbuoy_dS, dSpV_dT, dSpV_dS, rho_int, T_int, Sal_int, &
-  !$omp &                            pressure, I_dz_int, u, v, T, Sal, nzc_2d, a1_col, c1_col,&
+  !$omp &                            pressure, I_dz_int, u, v, T, Sal, nzc_2d, a1, c1, &
   !$omp &                            kappa_full, tke_full, dz_3d, f2_2d, do_col )
 
   do jsb=js,je,njj ; do isb=is,ie,nii
@@ -310,10 +311,9 @@ subroutine Calculate_kappa_shear(u_in, v_in, h, tv, p_surf, kappa_io, tke_io, &
 
     nzc_max = 0
 
-    !$omp target teams loop collapse(2) &
-    !$omp & private(nzc, surface_pres, dz_in_lay, b1, d1, bd1, i, j, a1_col, c1_col) &
-    !$omp & reduction(max:nzc_max)
-    do  jj=1,jje ; do ii=1,iie ; if (G%mask2dT(isb+ii-1, jsb+jj-1) > 0.0 ) then
+    do concurrent (jj=1:jje, ii=1:iie, G%mask2dT(isb+ii-1, jsb+jj-1) > 0.0) &
+                 DO_LOCALITY(local(nzc, surface_pres, dz_in_lay, b1, d1, bd1, i, j, k)) &
+                 DO_LOCALITY(reduce(max: nzc_max))
       i = isb + ii - 1 ; j = jsb + jj - 1
 
       ! Store a transposed version of the initial arrays.
@@ -396,34 +396,36 @@ subroutine Calculate_kappa_shear(u_in, v_in, h, tv, p_surf, kappa_io, tke_io, &
       ! Determine the velocities and thicknesses after eliminating massless
       ! layers and applying a time-step of background diffusion.
       if (nzc > 1) then
-        a1_col(2) = k0dt*I_dz_int(ii,jj,2)
-        b1 = 1.0 / (h_lay(ii,jj,1) + a1_col(2))
+        a1(ii,jj,2) = k0dt*I_dz_int(ii,jj,2)
+        b1 = 1.0 / (h_lay(ii,jj,1) + a1(ii,jj,2))
         u(ii,jj,1) = b1 * u0xdz(ii,jj,1) ; v(ii,jj,1) = b1 * v0xdz(ii,jj,1)
         T(ii,jj,1) = b1 * T0xdz(ii,jj,1) ; Sal(ii,jj,1) = b1 * S0xdz(ii,jj,1)
-        c1_col(2) = a1_col(2) * b1 ; d1 = h_lay(ii,jj,1) * b1 ! = 1 - c1
+        c1(ii,jj,2) = a1(ii,jj,2) * b1 ; d1 = h_lay(ii,jj,1) * b1 ! = 1 - c1
         do k=2,nzc-1
-          bd1 = h_lay(ii,jj,k) + d1*a1_col(k)
-          a1_col(k+1) = k0dt*I_dz_int(ii,jj,k+1)
-          b1 = 1.0 / (bd1 + a1_col(k+1))
-          u(ii,jj,k) = b1 * (u0xdz(ii,jj,k) + a1_col(k)*u(ii,jj,k-1))
-          v(ii,jj,k) = b1 * (v0xdz(ii,jj,k) + a1_col(k)*v(ii,jj,k-1))
-          T(ii,jj,k) = b1 * (T0xdz(ii,jj,k) + a1_col(k)*T(ii,jj,k-1))
-          Sal(ii,jj,k) = b1 * (S0xdz(ii,jj,k) + a1_col(k)*Sal(ii,jj,k-1))
-          c1_col(k+1) = a1_col(k+1) * b1 ; d1 = bd1 * b1 ! d1 = 1 - c1
+          bd1 = h_lay(ii,jj,k) + d1*a1(ii,jj,k)
+          a1(ii,jj,k+1) = k0dt*I_dz_int(ii,jj,k+1)
+          b1 = 1.0 / (bd1 + a1(ii,jj,k+1))
+          u(ii,jj,k) = b1 * (u0xdz(ii,jj,k) + a1(ii,jj,k)*u(ii,jj,k-1))
+          v(ii,jj,k) = b1 * (v0xdz(ii,jj,k) + a1(ii,jj,k)*v(ii,jj,k-1))
+          T(ii,jj,k) = b1 * (T0xdz(ii,jj,k) + a1(ii,jj,k)*T(ii,jj,k-1))
+          Sal(ii,jj,k) = b1 * (S0xdz(ii,jj,k) + a1(ii,jj,k)*Sal(ii,jj,k-1))
+          c1(ii,jj,k+1) = a1(ii,jj,k+1) * b1 ; d1 = bd1 * b1 ! d1 = 1 - c1
         enddo
         ! rho or T and S have insulating boundary conditions, u & v use no-slip
         ! bottom boundary conditions (if kappa0 > 0).
         ! For no-slip bottom boundary conditions
-        b1 = 1.0 / ((h_lay(ii,jj,nzc) + d1*a1_col(nzc)) + k0dt*I_dz_int(ii,jj,nzc+1))
-        u(ii,jj,nzc) = b1 * (u0xdz(ii,jj,nzc) + a1_col(nzc)*u(ii,jj,nzc-1))
-        v(ii,jj,nzc) = b1 * (v0xdz(ii,jj,nzc) + a1_col(nzc)*v(ii,jj,nzc-1))
+        b1 = 1.0 / ((h_lay(ii,jj,nzc) + d1*a1(ii,jj,nzc)) + k0dt*I_dz_int(ii,jj,nzc+1))
+        u(ii,jj,nzc) = b1 * (u0xdz(ii,jj,nzc) + a1(ii,jj,nzc)*u(ii,jj,nzc-1))
+        v(ii,jj,nzc) = b1 * (v0xdz(ii,jj,nzc) + a1(ii,jj,nzc)*v(ii,jj,nzc-1))
         ! For insulating boundary conditions
-        b1 = 1.0 / (h_lay(ii,jj,nzc) + d1*a1_col(nzc))
-        T(ii,jj,nzc) = b1 * (T0xdz(ii,jj,nzc) + a1_col(nzc)*T(ii,jj,nzc-1))
-        Sal(ii,jj,nzc) = b1 * (S0xdz(ii,jj,nzc) + a1_col(nzc)*Sal(ii,jj,nzc-1))
+        b1 = 1.0 / (h_lay(ii,jj,nzc) + d1*a1(ii,jj,nzc))
+        T(ii,jj,nzc) = b1 * (T0xdz(ii,jj,nzc) + a1(ii,jj,nzc)*T(ii,jj,nzc-1))
+        Sal(ii,jj,nzc) = b1 * (S0xdz(ii,jj,nzc) + a1(ii,jj,nzc)*Sal(ii,jj,nzc-1))
         do k=nzc-1,1,-1
-          u(ii,jj,k) = u(ii,jj,k) + c1_col(k+1)*u(ii,jj,k+1) ; v(ii,jj,k) = v(ii,jj,k) + c1_col(k+1)*v(ii,jj,k+1)
-          T(ii,jj,k) = T(ii,jj,k) + c1_col(k+1)*T(ii,jj,k+1) ; Sal(ii,jj,k) = Sal(ii,jj,k) + c1_col(k+1)*Sal(ii,jj,k+1)
+          u(ii,jj,k) = u(ii,jj,k) + c1(ii,jj,k+1)*u(ii,jj,k+1)
+          v(ii,jj,k) = v(ii,jj,k) + c1(ii,jj,k+1)*v(ii,jj,k+1)
+          T(ii,jj,k) = T(ii,jj,k) + c1(ii,jj,k+1)*T(ii,jj,k+1)
+          Sal(ii,jj,k) = Sal(ii,jj,k) + c1(ii,jj,k+1)*Sal(ii,jj,k+1)
         enddo
       else
         ! This is correct, but probably unnecessary.
@@ -448,7 +450,7 @@ subroutine Calculate_kappa_shear(u_in, v_in, h, tv, p_surf, kappa_io, tke_io, &
       nzc_2d(ii,jj) = nzc
       nzc_max = max( nzc_max, nzc)
 
-    endif ; enddo ; enddo ! end of j-loop, ! end of i-loop, !end of if (G%mask2dT(i,j) > 0.0)
+    enddo ! end of the loop over the ocean columns
 
 
     ! Get dbouy_Dt and dbouy_DS
@@ -644,7 +646,7 @@ subroutine Calculate_kappa_shear(u_in, v_in, h, tv, p_surf, kappa_io, tke_io, &
   !$omp &                            tke, kappa_avg, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
   !$omp &                            diag_N2_init, diag_S2_init, diag_N2_mean, diag_S2_mean, &
   !$omp &                            dbuoy_dT, dbuoy_dS, dSpV_dT, dSpV_dS, rho_int, T_int, Sal_int, &
-  !$omp &                            pressure, I_dz_int, u, v, T, Sal, a1_col, c1_col, nzc_2d, &
+  !$omp &                            pressure, I_dz_int, u, v, T, Sal, a1, c1, nzc_2d, &
   !$omp &                            kappa_full, tke_full, f2_2d, do_col )
 
 end subroutine Calculate_kappa_shear
@@ -739,10 +741,11 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     tke_full, & ! tke mapped back to the original interfaces [Z2 T-2 ~> m2 s-2].
     kf          ! The fractional weight of interface kc+1 for
                 ! interpolating back to the original index space [nondim].
-  real, dimension(SZK_(GV)+1) :: &
-    a1_col, &   ! a1 is the coupling between adjacent interfaces in the TKE,
+  real, dimension(merge(G%iecB-(G%isc-1)+2, CS%niblock, CS%niblock==0), &
+                  merge(G%jecB-(G%jsc-1)+2, CS%njblock, CS%njblock==0), SZK_(GV)+1) :: &
+    a1, &       ! a1 is the coupling between adjacent interfaces in the TKE,
                 ! velocity, and density equations [H ~> m or kg m-2]
-    c1_col      ! c1 is used in the tridiagonal (and similar) solvers [nondim].
+    c1          ! c1 is used in the tridiagonal (and similar) solvers [nondim].
 
   real, dimension(merge(G%iecB-(G%isc-1)+2, CS%niblock, CS%niblock==0), &
                   merge(G%jecB-(G%jsc-1)+2, CS%njblock, CS%njblock==0)) :: &
@@ -823,7 +826,7 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   !$omp &                            Idz, h_lay, dz_lay, u0xdz, v0xdz, T0xdz, S0xdz, &
   !$omp &                            kappa, tke, kappa_avg, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
   !$omp &                            I_dz_int, u, v, T, Sal, pressure, T_int, Sal_int, dbuoy_dT, dbuoy_dS, &
-  !$omp &                            dSpV_dT, dSpV_dS, rho_int, a1_col, c1_col, kc, kf, nzc_2d, f2_2d, do_col)
+  !$omp &                            dSpV_dT, dSpV_dS, rho_int, a1, c1, kc, kf, nzc_2d, f2_2d, do_col)
 
   if ((CS%id_N2_init>0) .or. CS%debug) diag_N2_init(:,:,:) = 0.0
   if ((CS%id_S2_init>0) .or. CS%debug) diag_S2_init(:,:,:) = 0.0
@@ -926,10 +929,8 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
       nzc_2d(II,JJ) = 0
     enddo
 
-    !$omp target teams loop collapse(2) &
-    !$omp & private(nzc, surface_pres, dz_in_lay, b1, d1, bd1, I, J, a1_col, c1_col) &
-    !$omp & reduction(max:nzc_max)
-    do JJ=1,JJe ; do II=1,IIe
+    do concurrent (JJ=1:JJe, II=1:IIe) DO_LOCALITY(local(nzc, surface_pres, dz_in_lay, b1, d1, bd1, I, J, k)) &
+                 DO_LOCALITY(reduce(max: nzc_max))
       I = IsbB + II - 1 ; J = JsbB + JJ - 1
 
       if ((G%mask2dCu(I,j) + G%mask2dCu(I,j+1)) + &
@@ -1016,36 +1017,36 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
         !   Determine the velocities and thermodynamic tracers after eliminating massless layers
         ! and applying a time-step of background diffusion.
         if (nzc > 1) then
-          a1_col(2) = k0dt*I_dz_int(II,JJ,2)
-          b1 = 1.0 / (h_lay(II,JJ,1) + a1_col(2))
+          a1(II,JJ,2) = k0dt*I_dz_int(II,JJ,2)
+          b1 = 1.0 / (h_lay(II,JJ,1) + a1(II,JJ,2))
           u(II,JJ,1) = b1 * u0xdz(II,JJ,1) ; v(II,JJ,1) = b1 * v0xdz(II,JJ,1)
           T(II,JJ,1) = b1 * T0xdz(II,JJ,1) ; Sal(II,JJ,1) = b1 * S0xdz(II,JJ,1)
-          c1_col(2) = a1_col(2) * b1 ; d1 = h_lay(II,JJ,1) * b1 ! = 1 - c1
+          c1(II,JJ,2) = a1(II,JJ,2) * b1 ; d1 = h_lay(II,JJ,1) * b1 ! = 1 - c1
           do k=2,nzc-1
-            bd1 = h_lay(II,JJ,k) + d1*a1_col(k)
-            a1_col(k+1) = k0dt*I_dz_int(II,JJ,k+1)
-            b1 = 1.0 / (bd1 + a1_col(k+1))
-            u(II,JJ,k) = b1 * (u0xdz(II,JJ,k) + a1_col(k)*u(II,JJ,k-1))
-            v(II,JJ,k) = b1 * (v0xdz(II,JJ,k) + a1_col(k)*v(II,JJ,k-1))
-            T(II,JJ,k) = b1 * (T0xdz(II,JJ,k) + a1_col(k)*T(II,JJ,k-1))
-            Sal(II,JJ,k) = b1 * (S0xdz(II,JJ,k) + a1_col(k)*Sal(II,JJ,k-1))
-            c1_col(k+1) = a1_col(k+1) * b1 ; d1 = bd1 * b1 ! d1 = 1 - c1
+            bd1 = h_lay(II,JJ,k) + d1*a1(II,JJ,k)
+            a1(II,JJ,k+1) = k0dt*I_dz_int(II,JJ,k+1)
+            b1 = 1.0 / (bd1 + a1(II,JJ,k+1))
+            u(II,JJ,k) = b1 * (u0xdz(II,JJ,k) + a1(II,JJ,k)*u(II,JJ,k-1))
+            v(II,JJ,k) = b1 * (v0xdz(II,JJ,k) + a1(II,JJ,k)*v(II,JJ,k-1))
+            T(II,JJ,k) = b1 * (T0xdz(II,JJ,k) + a1(II,JJ,k)*T(II,JJ,k-1))
+            Sal(II,JJ,k) = b1 * (S0xdz(II,JJ,k) + a1(II,JJ,k)*Sal(II,JJ,k-1))
+            c1(II,JJ,k+1) = a1(II,JJ,k+1) * b1 ; d1 = bd1 * b1 ! d1 = 1 - c1
           enddo
           ! rho or T and S have insulating boundary conditions, u & v use no-slip
           ! bottom boundary conditions (if kappa0 > 0).
           ! For no-slip bottom boundary conditions
-          b1 = 1.0 / ((h_lay(II,JJ,nzc) + d1*a1_col(nzc)) + k0dt*I_dz_int(II,JJ,nzc+1))
-          u(II,JJ,nzc) = b1 * (u0xdz(II,JJ,nzc) + a1_col(nzc)*u(II,JJ,nzc-1))
-          v(II,JJ,nzc) = b1 * (v0xdz(II,JJ,nzc) + a1_col(nzc)*v(II,JJ,nzc-1))
+          b1 = 1.0 / ((h_lay(II,JJ,nzc) + d1*a1(II,JJ,nzc)) + k0dt*I_dz_int(II,JJ,nzc+1))
+          u(II,JJ,nzc) = b1 * (u0xdz(II,JJ,nzc) + a1(II,JJ,nzc)*u(II,JJ,nzc-1))
+          v(II,JJ,nzc) = b1 * (v0xdz(II,JJ,nzc) + a1(II,JJ,nzc)*v(II,JJ,nzc-1))
           ! For insulating boundary conditions
-          b1 = 1.0 / (h_lay(II,JJ,nzc) + d1*a1_col(nzc))
-          T(II,JJ,nzc) = b1 * (T0xdz(II,JJ,nzc) + a1_col(nzc)*T(II,JJ,nzc-1))
-          Sal(II,JJ,nzc) = b1 * (S0xdz(II,JJ,nzc) + a1_col(nzc)*Sal(II,JJ,nzc-1))
+          b1 = 1.0 / (h_lay(II,JJ,nzc) + d1*a1(II,JJ,nzc))
+          T(II,JJ,nzc) = b1 * (T0xdz(II,JJ,nzc) + a1(II,JJ,nzc)*T(II,JJ,nzc-1))
+          Sal(II,JJ,nzc) = b1 * (S0xdz(II,JJ,nzc) + a1(II,JJ,nzc)*Sal(II,JJ,nzc-1))
           do k=nzc-1,1,-1
-            u(II,JJ,k) = u(II,JJ,k) + c1_col(k+1)*u(II,JJ,k+1)
-            v(II,JJ,k) = v(II,JJ,k) + c1_col(k+1)*v(II,JJ,k+1)
-            T(II,JJ,k) = T(II,JJ,k) + c1_col(k+1)*T(II,JJ,k+1)
-            Sal(II,JJ,k) = Sal(II,JJ,k) + c1_col(k+1)*Sal(II,JJ,k+1)
+            u(II,JJ,k) = u(II,JJ,k) + c1(II,JJ,k+1)*u(II,JJ,k+1)
+            v(II,JJ,k) = v(II,JJ,k) + c1(II,JJ,k+1)*v(II,JJ,k+1)
+            T(II,JJ,k) = T(II,JJ,k) + c1(II,JJ,k+1)*T(II,JJ,k+1)
+            Sal(II,JJ,k) = Sal(II,JJ,k) + c1(II,JJ,k+1)*Sal(II,JJ,k+1)
           enddo
         else
           ! This is correct, but probably unnecessary.
@@ -1082,7 +1083,7 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
         nzc_2d(II,JJ) = nzc
         nzc_max = max( nzc_max, nzc )
       endif ! end if ((G%mask2dCu(I,j)
-    enddo ; enddo ! end of the setup I- and J-loops
+    enddo ! end of the setup loop over the vertex columns
 
     ! Calculate the thermodynamic coefficients for all of the vertex columns at once.
     if (use_temperature) then
@@ -1364,7 +1365,7 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   !$omp &                            Idz, h_lay, dz_lay, u0xdz, v0xdz, T0xdz, S0xdz, &
   !$omp &                            kappa, tke, kappa_avg, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
   !$omp &                            I_dz_int, u, v, T, Sal, pressure, T_int, Sal_int, dbuoy_dT, dbuoy_dS, &
-  !$omp &                            dSpV_dT, dSpV_dS, rho_int, a1_col, c1_col, kc, kf, nzc_2d, f2_2d, do_col)
+  !$omp &                            dSpV_dT, dSpV_dS, rho_int, a1, c1, kc, kf, nzc_2d, f2_2d, do_col)
 
 end subroutine Calc_kappa_shear_vertex
 
