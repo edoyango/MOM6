@@ -1775,27 +1775,23 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
         endif
         do K=max(ks_kappa(II,jj)-1,2),min(ke_kappa(II,jj)+1,nzc(II,jj))
           if (.not.going(II,jj)) exit
-          if (going(II,jj) .and. (K >= max(ks_kappa(II,jj)-1,2)) .and. (K <= ke_kappa(II,jj)+1)) then
-            if (K <= nzc(II,jj)) then
-              if (N2(II,jj,K) < Ri_crit * S2(II,jj,K)) then ! Equivalent to Ri < Ri_crit.
-                K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
-                    ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
-                if (CS%restrictive_tolerance_check) then
-                  if ((K_src_test > min(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
-                      (K_src_test < max(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
-                    valid_dt(II,jj) = .false. ; going(II,jj) = .false.
-                  endif
-                else
-                  if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
-                      (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
-                    valid_dt(II,jj) = .false. ; going(II,jj) = .false.
-                  endif
-                endif
-              else
-                if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K))) then
-                  valid_dt(II,jj) = .false. ; going(II,jj) = .false.
-                endif
+          if (N2(II,jj,K) < Ri_crit * S2(II,jj,K)) then ! Equivalent to Ri < Ri_crit.
+            K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
+                ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
+            if (CS%restrictive_tolerance_check) then
+              if ((K_src_test > min(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
+                  (K_src_test < max(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
+                valid_dt(II,jj) = .false. ; going(II,jj) = .false.
               endif
+            else
+              if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
+                  (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
+                valid_dt(II,jj) = .false. ; going(II,jj) = .false.
+              endif
+            endif
+          else
+            if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K))) then
+              valid_dt(II,jj) = .false. ; going(II,jj) = .false.
             endif
           endif
         enddo
@@ -1846,20 +1842,16 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
         endif
         do K=max(ks_kappa(II,jj)-1,2),min(ke_kappa(II,jj)+1,nzc(II,jj))
           if (.not.going(II,jj)) exit
-          if (going(II,jj) .and. (K >= max(ks_kappa(II,jj)-1,2)) .and. (K <= ke_kappa(II,jj)+1)) then
-            if (K <= nzc(II,jj)) then
-              if (N2(II,jj,K) < Ri_crit * S2(II,jj,K)) then ! Equivalent to Ri < Ri_crit.
-                K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
-                    ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
-                if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
-                    (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
-                  valid_dt(II,jj) = .false. ; going(II,jj) = .false.
-                endif
-              else
-                if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K))) then
-                  valid_dt(II,jj) = .false. ; going(II,jj) = .false.
-                endif
-              endif
+          if (N2(II,jj,K) < Ri_crit * S2(II,jj,K)) then ! Equivalent to Ri < Ri_crit.
+            K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
+                ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
+            if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
+                (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
+              valid_dt(II,jj) = .false. ; going(II,jj) = .false.
+            endif
+          else
+            if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K))) then
+              valid_dt(II,jj) = .false. ; going(II,jj) = .false.
             endif
           endif
         enddo
