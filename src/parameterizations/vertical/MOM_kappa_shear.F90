@@ -2371,6 +2371,7 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
                         ! method [nondim]
   logical :: any_iterating ! True if any column of the block is still iterating
   integer :: k_lo, k_hi ! The range of interfaces worked on by any column of the block in a loop
+  integer :: kb_max     ! The deepest interface in the back-substitution for kappa of any column of the block
   integer :: nz_max     ! The largest number of layers of the columns worked on
   integer :: ke_tke_max ! The largest value of ke_tke of the columns using separate steps
   integer :: II, itt, k, K2, kb, nz
@@ -2644,15 +2645,16 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
         endif
       enddo
     enddo
-    k_lo = nz_max+2 ; k_hi = 0
+    k_lo = nz_max+2 ; k_hi = 0 ; kb_max = 0
     do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(kb)) DO_LOCALITY(reduce(min: k_lo)) &
-                 DO_LOCALITY(reduce(max: k_hi))
+                 DO_LOCALITY(reduce(max: k_hi, kb_max))
       going(II,jj) = (iterating(II,jj) .and. .not.do_Newton(II,jj))
       if (going(II,jj)) then
         kb = ke_kappa(II,jj)
         K_Q(II,jj,kb) = kappa(II,jj,kb) / tke(II,jj,kb)
         dK(II,jj,kb) = dK(II,jj,kb) + kappa(II,jj,kb)
         k_lo = min(k_lo, ke_kappa(II,jj)+2) ; k_hi = max(k_hi, ke_kappa_prev(II,jj))
+        kb_max = max(kb_max, ke_kappa(II,jj)-1)
       endif
     enddo
     if (k_lo <= k_hi) then
@@ -2661,12 +2663,8 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
         dK(II,jj,K) = -kappa(II,jj,K) ; kappa(II,jj,K) = 0.0 ; K_Q(II,jj,K) = 0.0
       enddo
     endif
-    k_hi = 0
-    do concurrent (jj=1:jje_blk, II=1:iie_blk, going(II,jj)) DO_LOCALITY(reduce(max: k_hi))
-      k_hi = max(k_hi, ke_kappa(II,jj)-1)
-    enddo
     do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K))
-      do K=k_hi,2,-1
+      do K=kb_max,2,-1
         if (.not.going(II,jj)) exit
         if (going(II,jj) .and. (K <= ke_kappa(II,jj)-1)) then
           kappa(II,jj,K) = kappa(II,jj,K) + cK(II,jj,K+1)*kappa(II,jj,K+1)
