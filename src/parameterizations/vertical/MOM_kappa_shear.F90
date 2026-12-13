@@ -1522,7 +1522,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   integer :: k_lim      ! The deepest layer of the columns of the block that limit their time step, or 0
   integer :: k_mix      ! The deepest interface of the columns of the block that are mixing, or 0
   logical :: any_searching ! True if any column of the block may still be searching for its time step
-  logical :: any_refining  ! True if any column of the block may be refining its time step
+  logical :: any_refining  ! True if any column of the block is refining its time step
   logical :: any_col       ! True if any column of the block is worked on
   integer :: jj ! The block-local j-index of a row
   integer :: II, k, nz, itt, itt_dt
@@ -1745,8 +1745,8 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       tol_chg(II,jj,K) = tol2 * local_src_avg(II,jj,K)
     enddo
 
-    ! Only the columns that limit their time step search for it and refine it.
-    any_searching = (k_lim > 0) ; any_refining = (k_lim > 0)
+    ! Only the columns that limit their time step search for it.
+    any_searching = (k_lim > 0)
 
     do itt_dt=1,(CS%max_KS_it+1-itt)/2
       if (.not.any_searching) exit
@@ -1814,7 +1814,8 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 
     enddo
 
-    do concurrent (jj=1:jje_blk, II=1:iie_blk)
+    any_refining = .false.
+    do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(reduce(.or.: any_refining))
       refining(II,jj) = .false.
       if (limit_dt(II,jj)) then
         if ((dt_test(II,jj) < dt_rem(II,jj)) .and. valid_dt(II,jj)) then
@@ -1824,6 +1825,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
           dt_inc(II,jj) = 0.0
         endif
       endif
+      any_refining = any_refining .or. refining(II,jj)
     enddo
 
     do itt_dt=1,dt_refinements
