@@ -2590,9 +2590,9 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
       enddo
     endif
     do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K)) DO_LOCALITY(local(bKd1, bK))
-      do K=2,nz_max
+      do K=2,nzc(II,jj)
         if (.not.going(II,jj)) exit
-        if (going(II,jj) .and. (K <= nzc(II,jj))) then
+        if (going(II,jj)) then
           dK(II,jj,K) = -kappa(II,jj,K)
           if (itt>1) &
             I_Ld2(II,jj,K) = dz_h_Int(II,jj,K)*(N2(II,jj,K)*Ilambda2 + f2(II,jj)) / tke(II,jj,K) + I_L2_bdry(II,jj,K)
@@ -2695,9 +2695,9 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
     do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K)) &
                  DO_LOCALITY(local(I_Q, kap_src, decay_term_k, bK, tke_src, v1, v2)) &
                  DO_LOCALITY(local(decay_term_Q, bQ))
-      do K=2,nz_max
+      do K=2,nzc(II,jj)
         if (.not.going(II,jj)) exit
-        if (going(II,jj) .and. (K <= nzc(II,jj))) then
+        if (going(II,jj)) then
           I_Q = 1.0 / TKE(II,jj,K)
           I_Ld2(II,jj,K) = (N2(II,jj,K)*Ilambda2 + f2(II,jj)) * dz_h_Int(II,jj,K)*I_Q + I_L2_bdry(II,jj,K)
 
