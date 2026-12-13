@@ -121,8 +121,6 @@ type, public :: Kappa_shear_CS ; private
                              !  layers, rather than the interfaces.
   integer :: niblock         !< The i block size used in the kappa shear calculations [nondim].
   integer :: njblock         !< The j block size used in the kappa shear calculations [nondim].
-  integer :: segment_width   !< The number of adjacent columns in a row of a block whose iterations
-                             !! are worked through together, or 0 for the whole row [nondim].
   logical :: debug = .false. !< If true, write verbose debugging messages.
   type(diag_ctrl), pointer :: diag => NULL() !< A structure that is used to
                              !! regulate the timing of diagnostic output.
@@ -796,8 +794,6 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
                                ! is room, to supply the II+1 that the corner interpolation reads.
   integer :: JebB_read         ! Last J index filled into the block, as IebB_read but in J.
   integer :: IIe, JJe          ! Valid block-local end bounds for face-indexed loops.
-  integer :: IIe_pad           ! IIe rounded up to a whole number of segments, if there is room, so that the
-                               ! lanes of the last vector of each row are columns that are not worked on.
   integer :: ii, jj            ! Block-local 1-based i and j indices
   integer :: nzc_max           ! Max value of nzc across all columns
 
@@ -1149,20 +1145,9 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
                        (G%mask2dCv(i,J) + G%mask2dCv(i+1,J)) > 0.0)
       f2_2d(II,JJ) = G%Coriolis2Bu(I,J)
     enddo
-    ! Pad each row to a whole number of segments with columns that are not worked on, so that the lanes of
-    ! the last segment of a row are all in the vector body of the column loops.  The guard avoids a zero-trip
-    ! do concurrent over a section that starts past the end of the array, which fails on some device compilers.
-    IIe_pad = IIe
-    if (CS%segment_width > 0) IIe_pad = min(nIIB, CS%segment_width*((IIe + CS%segment_width - 1) / CS%segment_width))
-    if (IIe_pad > IIe) then
-      do concurrent( JJ=1:JJe, II=IIe+1:IIe_pad )
-        do_col(II,JJ) = .false. ; nzc_2d(II,JJ) = 0 ; f2_2d(II,JJ) = 0.0
-      enddo
-    endif
-
     call kappa_shear_block(kappa, tke, dt, nzc_2d, f2_2d, do_col, dbuoy_dT, dbuoy_dS, h_lay, dz_lay, &
                            I_dz_int, kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
-                           CS, GV, US, nIIB, nJJB, IIe_pad, JJe)
+                           CS, GV, US, nIIB, nJJB, IIe, JJe)
 
     do concurrent( JJ=1:JJe, II=1:IIe ) DO_LOCALITY(local(nzc, I, J))
       I = IsbB + II - 1 ; J = JsbB + JJ - 1
@@ -1384,21 +1369,23 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
 end subroutine Calc_kappa_shear_vertex
 
 
-!> This subroutine calculates shear-driven diffusivity and TKE in the columns of a block by calling
-!! kappa_shear_segment, which works on segments of the rows of the block in a single loop that is
-!! offloaded to GPUs.  It holds the work space of kappa_shear_segment in block-sized arrays, so the
-!! memory it uses scales with the block size.
+!> This subroutine calculates shear-driven diffusivity and TKE in the columns of a block.  It works on all of the
+!! columns of the block together, in a series of offloaded loops over the rows and columns of the block that are
+!! separated only by calls to calculate_projected_state and find_kappa_tke, which have such loops
+!! inside them.  It steps through the iterations on the host, so that the columns advance in step, and the state of
+!! each column is kept in block-sized arrays and the input arrays are worked on in place.  The work space of the
+!! routines that it calls is also held in block-sized arrays, so the memory it uses scales with the block size.
 subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
                              kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
-                             CS, GV, US, nib, njb, iie, jje)
+                             CS, GV, US, nib, njb, iie_blk, jje_blk)
   type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
   type(unit_scale_type),   intent(in) :: US  !< A dimensional unit scaling type
   type(Kappa_shear_CS),    intent(in) :: CS  !< The control structure returned by a previous call to
                                              !! kappa_shear_init.
   integer, intent(in) :: nib !< The first dimension of the block-sized arrays
   integer, intent(in) :: njb !< The second dimension of the block-sized arrays
-  integer, intent(in) :: iie !< The number of columns of the block to work on in the first dimension
-  integer, intent(in) :: jje !< The number of columns of the block to work on in the second dimension
+  integer, intent(in) :: iie_blk !< The number of columns of the block to work on in the first dimension
+  integer, intent(in) :: jje_blk !< The number of columns of the block to work on in the second dimension
   real, dimension(nib,njb,SZK_(GV)+1), &
                 intent(inout) :: kappa    !< The time-weighted average of kappa [H Z T-1 ~> m2 s-1 or Pa s]
   real, dimension(nib,njb,SZK_(GV)+1), &
@@ -1454,7 +1441,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
                 intent(inout) :: S2_mean  !< The time-weighted average of S2 [T-2 ~> s-2].
 
   ! Local variables
-  ! The work space of kappa_shear_segment and of the routines that it calls, which are described there.
+  ! The state of the columns and the work space of the routines that are called
   real, dimension(nib,njb,SZK_(GV)) :: &
     Idz, &              ! The inverse of the distance between TKE points [Z-1 ~> m-1]
     u_test, v_test, &   ! Temporary velocities [L T-1 ~> m s-1]
@@ -1509,333 +1496,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   logical, dimension(nib,njb) :: &
     active, limit_dt, searching, valid_dt, refining, mixing, use_col, & ! The state of each column
     do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, going ! The state of each column
-  integer, dimension(nib,njb) :: &
-    nz_max_seg, k_lim_seg, k_mix_seg ! Loop limits of each segment, indexed by the segment and the row
-  integer :: nw         ! The number of columns in each segment of a row
-  integer :: nseg       ! The number of segments in each row
 
-  if ((iie < 1) .or. (jje < 1)) return
-
-  !$omp target enter data map(alloc: Idz, u_test, v_test, T_test, S_test, aQ, dQdz, N2, S2, h_Int, dz_Int, &
-  !$omp &                            dz_h_Int, kappa_src, kappa_out, kappa_mid, kappa_pred, tke_pred, I_L2_bdry, &
-  !$omp &                            K_Q, K_Q_tmp, local_src_avg, tol_min, tol_max, tol_chg, dist_from_top, &
-  !$omp &                            h_from_top, local_src, dK, dQ, cQ, cK, c1, I_Ld2, TKE_decay, k_src, &
-  !$omp &                            dQmdK, dKdQ, e1)
-  !$omp target enter data map(alloc: dt_rem, dt_now, dt_test, dt_inc, dt_cps, Idtt, dt_wt, dist_from_bot, &
-  !$omp &                            h_from_bot, a_b, d1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
-  !$omp &                            ks_kappa, ke_kappa, ks_c, ke_c, ks_src, ke_src, ks_kap, ke_kap, &
-  !$omp &                            ks_kap_prev, ke_kap_prev, ke_tke, k_exit, active, limit_dt, searching, &
-  !$omp &                            valid_dt, refining, mixing, use_col, do_Newton, abort_Newton, &
-  !$omp &                            within_tolerance, check_Newton, iterating, going, &
-  !$omp &                            nz_max_seg, k_lim_seg, k_mix_seg)
-
-  nw = CS%segment_width
-  if ((nw == 0) .or. (nw > iie)) nw = iie
-  nseg = (iie + nw - 1) / nw
-
-  call kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
-                 kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, do_col, &
-                 Idz, u_test, v_test, T_test, S_test, N2, S2, h_Int, dz_Int, dz_h_Int, kappa_src, &
-                 kappa_out, kappa_mid, tke_pred, kappa_pred, I_L2_bdry, K_Q, K_Q_tmp, local_src_avg, &
-                 tol_min, tol_max, tol_chg, dist_from_top, h_from_top, local_src, &
-                 aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, dKdQ, e1, c1, &
-                 dt_rem, dt_now, dt_test, dt_inc, dt_cps, Idtt, dt_wt, dist_from_bot, h_from_bot, &
-                 ks_kappa, ke_kappa, active, limit_dt, searching, valid_dt, refining, mixing, use_col, &
-                 a_b, d1, ks_c, ke_c, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
-                 ks_src, ke_src, ks_kap, ke_kap, ks_kap_prev, ke_kap_prev, ke_tke, k_exit, &
-                 do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, going, &
-                 nz_max_seg, k_lim_seg, k_mix_seg, CS, GV, US, nib, njb, nw, nseg, iie, jje)
-
-  !$omp target exit data map(delete: Idz, u_test, v_test, T_test, S_test, aQ, dQdz, N2, S2, h_Int, dz_Int, &
-  !$omp &                            dz_h_Int, kappa_src, kappa_out, kappa_mid, kappa_pred, tke_pred, I_L2_bdry, &
-  !$omp &                            K_Q, K_Q_tmp, local_src_avg, tol_min, tol_max, tol_chg, dist_from_top, &
-  !$omp &                            h_from_top, local_src, dK, dQ, cQ, cK, c1, I_Ld2, TKE_decay, k_src, &
-  !$omp &                            dQmdK, dKdQ, e1)
-  !$omp target exit data map(delete: dt_rem, dt_now, dt_test, dt_inc, dt_cps, Idtt, dt_wt, dist_from_bot, &
-  !$omp &                            h_from_bot, a_b, d1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
-  !$omp &                            ks_kappa, ke_kappa, ks_c, ke_c, ks_src, ke_src, ks_kap, ke_kap, &
-  !$omp &                            ks_kap_prev, ke_kap_prev, ke_tke, k_exit, active, limit_dt, searching, &
-  !$omp &                            valid_dt, refining, mixing, use_col, do_Newton, abort_Newton, &
-  !$omp &                            within_tolerance, check_Newton, iterating, going, &
-  !$omp &                            nz_max_seg, k_lim_seg, k_mix_seg)
-
-end subroutine kappa_shear_block
-
-!> This subroutine calculates shear-driven diffusivity and TKE in the columns of a block.  It works on all of the
-!! columns of the block together, in a series of offloaded loops over the rows and columns of the block that are
-!! separated only by calls to calculate_projected_state_segment and find_kappa_tke_segment, which have such loops
-!! inside them.  It steps through the iterations on the host, so that the columns advance in step, and the state of
-!! each column is kept in block-sized arrays and the input arrays are worked on in place.  All of its work space is
-!! passed in, so it has no local arrays.
-subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay, dz_lay, I_dz_int, &
-                      kappa_avg, u, v, T, Sal, tke_avg, N2_init, S2_init, N2_mean, S2_mean, do_col, &
-                      Idz, u_test, v_test, T_test, S_test, N2, S2, h_Int, dz_Int, dz_h_Int, kappa_src, &
-                      kappa_out, kappa_mid, tke_pred, kappa_pred, I_L2_bdry, K_Q, K_Q_tmp, local_src_avg, &
-                      tol_min, tol_max, tol_chg, dist_from_top, h_from_top, local_src, &
-                      aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, dKdQ, e1, c1, &
-                      dt_rem, dt_now, dt_test, dt_inc, dt_cps, Idtt, dt_wt, dist_from_bot, h_from_bot, &
-                      ks_kappa, ke_kappa, active, limit_dt, searching, valid_dt, refining, mixing, use_col, &
-                      a_b, d1, ks_c, ke_c, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
-                      ks_src, ke_src, ks_kap, ke_kap, ks_kap_prev, ke_kap_prev, ke_tke, k_exit, &
-                      do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, going, &
-                      nz_max_seg, k_lim_seg, k_mix_seg, CS, GV, US, nib, njb, nw, nseg, iie_blk, jje_blk)
-  type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
-  type(unit_scale_type),   intent(in) :: US  !< A dimensional unit scaling type
-  type(Kappa_shear_CS),    intent(in) :: CS  !< The control structure returned by a previous call to
-                                             !! kappa_shear_init.
-  integer, intent(in) :: nib !< The first dimension of the block-sized arrays
-  integer, intent(in) :: njb !< The second dimension of the block-sized arrays
-  integer, intent(in) :: nw   !< The number of columns in each segment of a row
-  integer, intent(in) :: nseg !< The number of segments in each row
-  integer, intent(in) :: iie_blk !< The number of columns of the block to work on in the first dimension
-  integer, intent(in) :: jje_blk !< The number of columns of the block to work on in the second dimension
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: kappa    !< The time-weighted average of kappa [H Z T-1 ~> m2 s-1 or Pa s]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: tke      !< The Turbulent Kinetic Energy per unit mass at
-                                          !! an interface [Z2 T-2 ~> m2 s-2].
-  real,         intent(in)    :: dt       !< Time increment [T ~> s].
-  integer, dimension(nib,njb), &
-                intent(in)    :: nzc      !< The number of active layers in each column.
-  real, dimension(nib,njb), &
-                intent(in)    :: f2       !< The square of the Coriolis parameter of each column [T-2 ~> s-2].
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(in)    :: dbuoy_dT !< The derivative of buoyancy with respect to temperature
-                                          !! [H L T-2 ~> m s-2 degC-1 or m s-2 kg-1 m2]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(in)    :: dbuoy_dS !< The derivative of buoyancy with respect to salinity
-                                          !! [H L T-2 ~> m s-2 ppt-1 or m s-2 kg-1 m2]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(in)    :: hlay     !< The layer thickness [H ~> m or kg m-2]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(in)    :: dz_lay   !< The geometric layer thickness in height units [Z ~> m]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(in)    :: I_dz_int !< The inverse of the distance between velocity & density
-                                          !! points above and below an interface [Z-1 ~> m-1].
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: kappa_avg !< The time-weighted average of kappa [H Z T-1 ~> m2 s-1 or Pa s]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(inout) :: u        !< On entry, the zonal velocity after eliminating massless layers
-                                          !! and applying background diffusion; on exit, the projected
-                                          !! zonal velocity [L T-1 ~> m s-1]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(inout) :: v        !< On entry, the meridional velocity after eliminating massless
-                                          !! layers and applying background diffusion; on exit, the
-                                          !! projected meridional velocity [L T-1 ~> m s-1]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(inout) :: T        !< On entry, the temperature after eliminating massless layers
-                                          !! and applying background diffusion; on exit, the projected
-                                          !! temperature [C ~> degC]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(inout) :: Sal      !< On entry, the salinity after eliminating massless layers
-                                          !! and applying background diffusion; on exit, the projected
-                                          !! salinity [S ~> ppt]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: tke_avg  !< The time-weighted average of TKE [Z2 T-2 ~> m2 s-2].
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: N2_init  !< The initial value of N2 [T-2 ~> s-2].
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: S2_init  !< The initial value of S2 [T-2 ~> s-2].
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: N2_mean  !< The time-weighted average of N2 [T-2 ~> s-2].
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: S2_mean  !< The time-weighted average of S2 [T-2 ~> s-2].
-  logical, dimension(nib,njb), &
-                intent(in)    :: do_col   !< True for the columns of the segment to work on
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(inout) :: Idz      !< Work space for the inverse of the distance between TKE points
-                                          !! [Z-1 ~> m-1]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(inout) :: u_test   !< Work space for temporary velocities [L T-1 ~> m s-1]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(inout) :: v_test   !< Work space for temporary velocities [L T-1 ~> m s-1]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(inout) :: T_test   !< Work space for temporary temperatures [C ~> degC]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(inout) :: S_test   !< Work space for temporary salinities [S ~> ppt]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: N2       !< Work space for the squared buoyancy frequency at an
-                                          !! interface [T-2 ~> s-2]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: S2       !< Work space for the squared shear at an interface [T-2 ~> s-2]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: h_Int    !< Work space for the extent of a finite-volume space surrounding
-                                          !! an interface, as used in calculating kappa and TKE [H ~> m or kg m-2]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: dz_Int   !< Work space for the vertical distance with the space surrounding
-                                          !! an interface, as used in calculating kappa and TKE [Z ~> m]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: dz_h_Int !< Work space for the ratio of the vertical distances to the
-                                          !! thickness around an interface [Z H-1 ~> nondim or m3 kg-1]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: kappa_src !< Work space for the shear-dependent source term in the kappa
-                                          !! equation [T-1 ~> s-1]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: kappa_out !< Work space for the kappa that results from the kappa equation
-                                          !! [H Z T-1 ~> m2 s-1 or Pa s]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: kappa_mid !< Work space for the average of the initial and predictor
-                                          !! estimates of kappa [H Z T-1 ~> m2 s-1 or Pa s]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: tke_pred !< Work space for the value of TKE from a predictor step
-                                          !! [Z2 T-2 ~> m2 s-2]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: kappa_pred !< Work space for the value of kappa from a predictor step
-                                          !! [H Z T-1 ~> m2 s-1 or Pa s]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: I_L2_bdry !< Work space for the inverse of the square of twice the harmonic
-                                          !! mean distance to the top and bottom boundaries [H-1 Z-1 ~> m-2 or m kg-1]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: K_Q      !< Work space for diffusivity divided by TKE [H T Z-1 ~> s or kg s m-3]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: K_Q_tmp  !< Work space for a temporary copy of diffusivity divided by TKE
-                                          !! [H T Z-1 ~> s or kg s m-3]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: local_src_avg !< Work space for the time-integral of the local source [nondim]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: tol_min  !< Work space for the minimum tolerated ksrc for the corrector step
-                                          !! [T-1 ~> s-1]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: tol_max  !< Work space for the maximum tolerated ksrc for the corrector step
-                                          !! [T-1 ~> s-1]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: tol_chg  !< Work space for the tolerated kappa change integrated over a
-                                          !! timestep [nondim]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: dist_from_top !< Work space for the distance from the top surface [Z ~> m]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: h_from_top !< Work space for the total thickness above an interface
-                                          !! [H ~> m or kg m-2]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: local_src !< Work space for the sum of all sources of kappa, including
-                                          !! kappa_src and sources from the elliptic term [T-1 ~> s-1]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(inout) :: aQ       !< Work space for find_kappa_tke_segment [H T-1 ~> m s-1 or kg m-2 s-1]
-  real, dimension(nib,njb,SZK_(GV)), &
-                intent(inout) :: dQdz     !< Work space for find_kappa_tke_segment [Z T-2 ~> m s-2]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: dK       !< Work space for find_kappa_tke_segment [H Z T-1 ~> m2 s-1 or Pa s]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: dQ       !< Work space for find_kappa_tke_segment [Z2 T-2 ~> m2 s-2]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: cQ       !< Work space for find_kappa_tke_segment [nondim]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: cK       !< Work space for find_kappa_tke_segment [nondim]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: I_Ld2    !< Work space for find_kappa_tke_segment [H-1 Z-1 ~> m-2 or m kg-1]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: TKE_decay !< Work space for find_kappa_tke_segment [T-1 ~> s-1]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: k_src    !< Work space for find_kappa_tke_segment [T-1 ~> s-1]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: dQmdK    !< Work space for find_kappa_tke_segment [Z T H-1 ~> s or m3 s kg-1]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: dKdQ     !< Work space for find_kappa_tke_segment [H Z-1 T-1 ~> s-1 or kg m-3 s-1]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: e1       !< Work space for find_kappa_tke_segment [nondim]
-  real, dimension(nib,njb,SZK_(GV)+1), &
-                intent(inout) :: c1       !< Work space for calculate_projected_state_segment [nondim]
-  real, dimension(nib,njb), &
-                intent(inout) :: dt_rem   !< Work space for the remaining time to advance the solution [T ~> s]
-  real, dimension(nib,njb), &
-                intent(inout) :: dt_now   !< Work space for the time step used in the current iteration [T ~> s]
-  real, dimension(nib,njb), &
-                intent(inout) :: dt_test  !< Work space for a time-step that is being tested for whether it
-                                          !! gives acceptably small changes in k_src [T ~> s]
-  real, dimension(nib,njb), &
-                intent(inout) :: dt_inc   !< Work space for an increment to dt_test that is being tested [T ~> s]
-  real, dimension(nib,njb), &
-                intent(inout) :: dt_cps   !< Work space for the time steps passed to
-                                          !! calculate_projected_state_segment [T ~> s]
-  real, dimension(nib,njb), &
-                intent(inout) :: Idtt     !< Work space for the inverse of the time-step being tested [T-1 ~> s-1]
-  real, dimension(nib,njb), &
-                intent(inout) :: dt_wt    !< Work space for the fractional weight of the current iteration [nondim]
-  real, dimension(nib,njb), &
-                intent(inout) :: dist_from_bot !< Work space for the distance from the bottom surface [Z ~> m]
-  real, dimension(nib,njb), &
-                intent(inout) :: h_from_bot !< Work space for the total thickness below an interface
-                                          !! [H ~> m or kg m-2]
-  integer, dimension(nib,njb), &
-                intent(inout) :: ks_kappa !< Work space for the topmost interface with a nonzero kappa
-  integer, dimension(nib,njb), &
-                intent(inout) :: ke_kappa !< Work space for the bottommost interface with a nonzero kappa
-  logical, dimension(nib,njb), &
-                intent(inout) :: active   !< Work space for whether a column is still being worked on
-  logical, dimension(nib,njb), &
-                intent(inout) :: limit_dt !< Work space for whether the time step of a column is being limited
-  logical, dimension(nib,njb), &
-                intent(inout) :: searching !< Work space for whether a column is still searching for an
-                                          !! acceptable time step
-  logical, dimension(nib,njb), &
-                intent(inout) :: valid_dt !< Work space for whether all levels of a column so far exhibit
-                                          !! acceptably small changes in k_src
-  logical, dimension(nib,njb), &
-                intent(inout) :: refining !< Work space for whether the time step of a column is being refined
-  logical, dimension(nib,njb), &
-                intent(inout) :: mixing   !< Work space for whether a column has any nonzero kappa
-  logical, dimension(nib,njb), &
-                intent(inout) :: use_col  !< Work space for the columns to work on in a call
-  real, dimension(nib,njb), &
-                intent(inout) :: a_b      !< Work space for calculate_projected_state_segment [H ~> m or kg m-2]
-  real, dimension(nib,njb), &
-                intent(inout) :: d1       !< Work space for calculate_projected_state_segment [nondim]
-  integer, dimension(nib,njb), &
-                intent(inout) :: ks_c     !< Work space for calculate_projected_state_segment
-  integer, dimension(nib,njb), &
-                intent(inout) :: ke_c     !< Work space for calculate_projected_state_segment
-  real, dimension(nib,njb), &
-                intent(inout) :: Newton_err !< Work space for find_kappa_tke_segment [nondim]
-  real, dimension(nib,njb), &
-                intent(inout) :: Newton_test !< Work space for find_kappa_tke_segment [nondim]
-  real, dimension(nib,njb), &
-                intent(inout) :: cQcomp   !< Work space for find_kappa_tke_segment [nondim]
-  real, dimension(nib,njb), &
-                intent(inout) :: cKcomp   !< Work space for find_kappa_tke_segment [nondim]
-  real, dimension(nib,njb), &
-                intent(inout) :: eden2    !< Work space for find_kappa_tke_segment [H Z-2 ~> m-1 or kg m-4]
-  real, dimension(nib,njb), &
-                intent(inout) :: ome      !< Work space for find_kappa_tke_segment [nondim]
-  integer, dimension(nib,njb), &
-                intent(inout) :: ks_src   !< Work space for find_kappa_tke_segment
-  integer, dimension(nib,njb), &
-                intent(inout) :: ke_src   !< Work space for find_kappa_tke_segment
-  integer, dimension(nib,njb), &
-                intent(inout) :: ks_kap   !< Work space for find_kappa_tke_segment
-  integer, dimension(nib,njb), &
-                intent(inout) :: ke_kap   !< Work space for find_kappa_tke_segment
-  integer, dimension(nib,njb), &
-                intent(inout) :: ks_kap_prev !< Work space for find_kappa_tke_segment
-  integer, dimension(nib,njb), &
-                intent(inout) :: ke_kap_prev !< Work space for find_kappa_tke_segment
-  integer, dimension(nib,njb), &
-                intent(inout) :: ke_tke   !< Work space for find_kappa_tke_segment
-  integer, dimension(nib,njb), &
-                intent(inout) :: k_exit   !< Work space for find_kappa_tke_segment
-  logical, dimension(nib,njb), &
-                intent(inout) :: do_Newton !< Work space for find_kappa_tke_segment
-  logical, dimension(nib,njb), &
-                intent(inout) :: abort_Newton !< Work space for find_kappa_tke_segment
-  logical, dimension(nib,njb), &
-                intent(inout) :: within_tolerance !< Work space for find_kappa_tke_segment
-  logical, dimension(nib,njb), &
-                intent(inout) :: check_Newton !< Work space for find_kappa_tke_segment
-  logical, dimension(nib,njb), &
-                intent(inout) :: iterating !< Work space for find_kappa_tke_segment
-  logical, dimension(nib,njb), &
-                intent(inout) :: going    !< Work space for whether a column is still in a loop that it
-                                          !! may leave early
-  integer, dimension(nib,njb), &
-                intent(inout) :: nz_max_seg !< Work space for the largest number of layers of the columns of each
-                                          !! segment, indexed by the segment and the row
-  integer, dimension(nib,njb), &
-                intent(inout) :: k_lim_seg !< Work space for the deepest layer of the columns of each segment
-                                          !! that limit their time step, or 0, indexed by the segment and the row
-  integer, dimension(nib,njb), &
-                intent(inout) :: k_mix_seg !< Work space for the deepest interface of the columns of each segment
-                                          !! that are mixing, or 0, indexed by the segment and the row
-
-  ! Local variables
   real :: K_src_test    ! The shear-dependent source term in the kappa equation with a time step that is
                         ! being tested [T-1 ~> s-1]
   real :: Ri_crit       !   The critical shear Richardson number for shear-
@@ -1862,6 +1523,20 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
   integer :: k_mix      ! The deepest interface of the columns of the block that are mixing, or 0
   integer :: jj ! The block-local j-index of a row
   integer :: II, k, nz, itt, itt_dt
+
+  if ((iie_blk < 1) .or. (jje_blk < 1)) return
+
+  !$omp target enter data map(alloc: Idz, u_test, v_test, T_test, S_test, aQ, dQdz, N2, S2, h_Int, dz_Int, &
+  !$omp &                            dz_h_Int, kappa_src, kappa_out, kappa_mid, kappa_pred, tke_pred, I_L2_bdry, &
+  !$omp &                            K_Q, K_Q_tmp, local_src_avg, tol_min, tol_max, tol_chg, dist_from_top, &
+  !$omp &                            h_from_top, local_src, dK, dQ, cQ, cK, c1, I_Ld2, TKE_decay, k_src, &
+  !$omp &                            dQmdK, dKdQ, e1)
+  !$omp target enter data map(alloc: dt_rem, dt_now, dt_test, dt_inc, dt_cps, Idtt, dt_wt, dist_from_bot, &
+  !$omp &                            h_from_bot, a_b, d1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
+  !$omp &                            ks_kappa, ke_kappa, ks_c, ke_c, ks_src, ke_src, ks_kap, ke_kap, &
+  !$omp &                            ks_kap_prev, ke_kap_prev, ke_tke, k_exit, active, limit_dt, searching, &
+  !$omp &                            valid_dt, refining, mixing, use_col, do_Newton, abort_Newton, &
+  !$omp &                            within_tolerance, check_Newton, iterating, going)
 
   Ri_crit = CS%Rino_crit
   k0dt = dt*CS%kappa_0
@@ -1971,12 +1646,11 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
   ! This call just calculates N2 and S2.
   do concurrent (jj=1:jje_blk, II=1:iie_blk, do_col(II,jj))
     dt_cps(II,jj) = 0.0
-    nz_max_seg(II,jj) = nz_max
   enddo
 
-  call calculate_projected_state_segment(kappa, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, dbuoy_dT, dbuoy_dS, &
+  call calculate_projected_state(kappa, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, dbuoy_dT, dbuoy_dS, &
                    CS%vel_underflow, u, v, T, Sal, N2, S2, do_col, c1, a_b, d1, ks_c, ke_c, &
-                   GV, US, nib, njb, nw, nseg, iie_blk, jje_blk)
+                   GV, US, nib, njb, iie_blk, jje_blk)
 
   do concurrent (K=1:nz_max+1, jj=1:jje_blk, II=1:iie_blk, do_col(II,jj)) ; if (K <= nzc(II,jj)+1) then
     N2_init(II,jj,K) = N2(II,jj,K)
@@ -2006,11 +1680,11 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
     ! Calculate new values of u, v, rho, N^2 and S.
     ! ----------------------------------------------------
 
-    call find_kappa_tke_segment(N2, S2, kappa, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
+    call find_kappa_tke(N2, S2, kappa, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
                 K_Q, tke, kappa_out, active, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, dKdQ, e1, &
                 Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, ks_kap_prev, &
                 ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, &
-                going, nib, njb, nw, nseg, iie_blk, jje_blk, kappa_src=kappa_src, local_src=local_src)
+                going, nib, njb, iie_blk, jje_blk, kappa_src=kappa_src, local_src=local_src)
 
     k_lim = 0
     do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K)) DO_LOCALITY(reduce(max: k_lim))
@@ -2074,9 +1748,9 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
         dt_cps(II,jj) = 0.5*dt_test(II,jj)
       enddo
 
-      call calculate_projected_state_segment(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
+      call calculate_projected_state(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
                    dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, searching, &
-                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, nw, nseg, iie_blk, jje_blk, ks_int=ks_kappa, &
+                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie_blk, jje_blk, ks_int=ks_kappa, &
                    ke_int=ke_kappa)
 
       do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K_src_test, K))
@@ -2141,9 +1815,9 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
         dt_cps(II,jj) = 0.5*(dt_test(II,jj)+dt_inc(II,jj))
       enddo
 
-      call calculate_projected_state_segment(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
+      call calculate_projected_state(kappa_out, u, v, T, Sal, dt_cps, nzc, hlay, I_dz_int, &
                    dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, refining, &
-                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, nw, nseg, iie_blk, jje_blk, ks_int=ks_kappa, &
+                   c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie_blk, jje_blk, ks_int=ks_kappa, &
                    ke_int=ke_kappa)
 
       do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K_src_test, K))
@@ -2210,20 +1884,20 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
     enddo
 
 
-    call calculate_projected_state_segment(kappa_out, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
+    call calculate_projected_state(kappa_out, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
                  dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, mixing, &
-                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, nw, nseg, iie_blk, jje_blk, ks_int=ks_kappa, &
+                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie_blk, jje_blk, ks_int=ks_kappa, &
                  ke_int=ke_kappa)
 
     do concurrent (K=1:k_mix, jj=1:jje_blk, II=1:iie_blk, mixing(II,jj) .and. (K <= nzc(II,jj)+1))
       K_Q_tmp(II,jj,K) = K_Q(II,jj,K)
     enddo
 
-    call find_kappa_tke_segment(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
+    call find_kappa_tke(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
                 K_Q_tmp, tke_pred, kappa_pred, mixing, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, &
                 dKdQ, e1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, &
                 ks_kap_prev, ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, &
-                check_Newton, iterating, going, nib, njb, nw, nseg, iie_blk, jje_blk)
+                check_Newton, iterating, going, nib, njb, iie_blk, jje_blk)
 
     do concurrent (jj=1:jje_blk) DO_LOCALITY(local(K))
       do concurrent (II=1:iie_blk, mixing(II,jj))
@@ -2236,16 +1910,16 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
       endif ; enddo ; enddo
     enddo
 
-    call calculate_projected_state_segment(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
+    call calculate_projected_state(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
                  dbuoy_dT, dbuoy_dS, CS%vel_underflow, u_test, v_test, T_test, S_test, N2, S2, mixing, &
-                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, nw, nseg, iie_blk, jje_blk, ks_int=ks_kappa, &
+                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie_blk, jje_blk, ks_int=ks_kappa, &
                  ke_int=ke_kappa)
 
-    call find_kappa_tke_segment(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
+    call find_kappa_tke(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
                 K_Q, tke_pred, kappa_pred, mixing, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, &
                 dKdQ, e1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, &
                 ks_kap_prev, ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, &
-                check_Newton, iterating, going, nib, njb, nw, nseg, iie_blk, jje_blk)
+                check_Newton, iterating, going, nib, njb, iie_blk, jje_blk)
 
     do concurrent (jj=1:jje_blk, II=1:iie_blk, mixing(II,jj))
       dt_wt(II,jj) = dt_now(II,jj) / dt ; dt_rem(II,jj) = dt_rem(II,jj) - dt_now(II,jj)
@@ -2265,9 +1939,9 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
       if (active(II,jj)) use_col(II,jj) = (dt_rem(II,jj) > 0.0)
     enddo
 
-    call calculate_projected_state_segment(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
+    call calculate_projected_state(kappa_mid, u, v, T, Sal, dt_now, nzc, hlay, I_dz_int, &
                  dbuoy_dT, dbuoy_dS, CS%vel_underflow, u, v, T, Sal, N2, S2, use_col, &
-                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, nw, nseg, iie_blk, jje_blk)
+                 c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie_blk, jje_blk)
 
     do concurrent (jj=1:jje_blk, II=1:iie_blk)
       if (active(II,jj)) then
@@ -2276,21 +1950,31 @@ subroutine kappa_shear_segment(kappa, tke, dt, nzc, f2, dbuoy_dT, dbuoy_dS, hlay
     enddo
   enddo ! end itt loop
 
-end subroutine kappa_shear_segment
+  !$omp target exit data map(delete: Idz, u_test, v_test, T_test, S_test, aQ, dQdz, N2, S2, h_Int, dz_Int, &
+  !$omp &                            dz_h_Int, kappa_src, kappa_out, kappa_mid, kappa_pred, tke_pred, I_L2_bdry, &
+  !$omp &                            K_Q, K_Q_tmp, local_src_avg, tol_min, tol_max, tol_chg, dist_from_top, &
+  !$omp &                            h_from_top, local_src, dK, dQ, cQ, cK, c1, I_Ld2, TKE_decay, k_src, &
+  !$omp &                            dQmdK, dKdQ, e1)
+  !$omp target exit data map(delete: dt_rem, dt_now, dt_test, dt_inc, dt_cps, Idtt, dt_wt, dist_from_bot, &
+  !$omp &                            h_from_bot, a_b, d1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
+  !$omp &                            ks_kappa, ke_kappa, ks_c, ke_c, ks_src, ke_src, ks_kap, ke_kap, &
+  !$omp &                            ks_kap_prev, ke_kap_prev, ke_tke, k_exit, active, limit_dt, searching, &
+  !$omp &                            valid_dt, refining, mixing, use_col, do_Newton, abort_Newton, &
+  !$omp &                            within_tolerance, check_Newton, iterating, going)
+
+end subroutine kappa_shear_block
 
 !> This subroutine calculates the velocities, temperatures and salinities that the water columns
 !! of a block will have after mixing for dt with diffusivities kappa, working through the levels of
 !! the columns of each row together, in loops over the rows and columns of the block that are
 !! offloaded to GPUs.  It also calculates the projected buoyancy frequency and shear.
-subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc, dz, I_dz_int, &
+subroutine calculate_projected_state(kappa, u0, v0, T0, S0, dt, nzc, dz, I_dz_int, &
                      dbuoy_dT, dbuoy_dS, vel_under, u, v, T, Sal, N2, S2, use_col, c1, a_b, d1, ks, ke, &
-                     GV, US, nib, njb, nw, nseg, iie_blk, jje_blk, ks_int, ke_int)
+                     GV, US, nib, njb, iie_blk, jje_blk, ks_int, ke_int)
   type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
   type(unit_scale_type),   intent(in) :: US  !< A dimensional unit scaling type
   integer, intent(in) :: nib !< The first dimension of the block-sized arrays
   integer, intent(in) :: njb !< The second dimension of the block-sized arrays
-  integer, intent(in) :: nw   !< The number of columns in each segment of a row
-  integer, intent(in) :: nseg !< The number of segments in each row
   integer, intent(in) :: iie_blk !< The number of columns of the block to work on in the first dimension
   integer, intent(in) :: jje_blk !< The number of columns of the block to work on in the second dimension
   real, dimension(nib,njb,SZK_(GV)+1), &
@@ -2333,7 +2017,7 @@ subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc, dz,
   real, dimension(nib,njb,SZK_(GV)+1), &
                 intent(inout) :: S2    !< The squared shear at interfaces [T-2 ~> s-2]
   logical, dimension(nib,njb), &
-                intent(in)    :: use_col !< True for the columns of the segment to work on
+                intent(in)    :: use_col !< True for the columns of the block to work on
   real, dimension(nib,njb,SZK_(GV)+1), &
                 intent(inout) :: c1    !< Work space for a tridiagonal variable [nondim]
   real, dimension(nib,njb), &
@@ -2489,25 +2173,23 @@ subroutine calculate_projected_state_segment(kappa, u0, v0, T0, S0, dt, nzc, dz,
       enddo
     enddo
   enddo ! end of the loop over rows
-end subroutine calculate_projected_state_segment
+end subroutine calculate_projected_state
 
 !> This subroutine calculates new, consistent estimates of TKE and kappa for the columns of a block, in
 !! loops over the rows and columns of the block that are offloaded to GPUs.  It steps through the
 !! levels and the iterations of all of the columns of the block together, keeping the state of the
 !! iterations of each column in block-sized work arrays.
-subroutine find_kappa_tke_segment(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, &
+subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, &
                       nzc, CS, GV, US, K_Q, tke, kappa, use_col, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, &
                       k_src, dQmdK, dKdQ, e1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
                       ks_src, ke_src, ks_kappa, ke_kappa, ks_kappa_prev, ke_kappa_prev, ke_tke, k_exit, &
                       do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, going, &
-                      nib, njb, nw, nseg, iie_blk, jje_blk, kappa_src, local_src)
+                      nib, njb, iie_blk, jje_blk, kappa_src, local_src)
   type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
   type(unit_scale_type),   intent(in) :: US  !< A dimensional unit scaling type
   type(Kappa_shear_CS),    intent(in) :: CS  !< This module's control structure.
   integer, intent(in) :: nib !< The first dimension of the block-sized arrays
   integer, intent(in) :: njb !< The second dimension of the block-sized arrays
-  integer, intent(in) :: nw   !< The number of columns in each segment of a row
-  integer, intent(in) :: nseg !< The number of segments in each row
   integer, intent(in) :: iie_blk !< The number of columns of the block to work on in the first dimension
   integer, intent(in) :: jje_blk !< The number of columns of the block to work on in the second dimension
   real, dimension(nib,njb,SZK_(GV)+1), &
@@ -2542,7 +2224,7 @@ subroutine find_kappa_tke_segment(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int
   real, dimension(nib,njb,SZK_(GV)+1), &
                 intent(inout) :: kappa    !< The diapycnal diffusivity at interfaces [H Z T-1 ~> m2 s-1 or Pa s]
   logical, dimension(nib,njb), &
-                intent(in)    :: use_col  !< True for the columns of the segment to work on
+                intent(in)    :: use_col  !< True for the columns of the block to work on
   real, dimension(nib,njb,SZK_(GV)), &
                 intent(inout) :: aQ       !< Work space for the coupling between adjacent interfaces in the TKE
                                           !! equations [H T-1 ~> m s-1 or kg m-2 s-1]
@@ -3304,7 +2986,7 @@ subroutine find_kappa_tke_segment(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int
       kappa_src(II,jj,K) = K_src(II,jj,K)
     enddo
   endif
-end subroutine find_kappa_tke_segment
+end subroutine find_kappa_tke
 
 !> This subroutine initializes the parameters that regulate shear-driven mixing
 function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
@@ -3335,17 +3017,11 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
   ! independent task in one kernel launch.
   integer, parameter :: default_niblock = 0 !< Default i block size, 0 being the full domain [nondim].
   integer, parameter :: default_njblock = 0 !< Default j block size, 0 being the full domain [nondim].
-  !   Each segment of a row of a block is worked through by one thread on the device, so the default
-  ! segment is a single column.
-  integer, parameter :: default_segment_width = 1 !< Default segment width [nondim].
 #else
-  !   A block that is 17 columns wide (one default segment of 16 columns plus the column of overlap that the
-  ! vertex scheme needs) keeps the per-column working arrays of a block in the cache on the CPU.
+  !   A block that is 17 columns wide (16 columns plus the column of overlap that the vertex scheme
+  ! needs) keeps the per-column working arrays of a block in the cache on the CPU.
   integer, parameter :: default_niblock = 17 !< Default i block size [nondim].
   integer, parameter :: default_njblock = 1 !< Default j block size [nondim].
-  !   On the CPU the iterations of a few adjacent columns are worked through together, so that they
-  ! can be vectorized while sharing cache lines.
-  integer, parameter :: default_segment_width = 16 !< Default segment width [nondim].
 #endif
   ! This include declares and sets the variable "version".
 # include "version_variable.h"
@@ -3390,17 +3066,10 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
                  "shear-driven mixing calculations.  A setting of 0 dynamically uses the "//&
                  "full computational domain height.", &
                  default=default_njblock, layoutParam=.true.)
-  call get_param(param_file, mdl, "KAPPA_SHEAR_SEGMENT_WIDTH", CS%segment_width, &
-                 "The number of adjacent columns in a row of a block whose iterations in the "//&
-                 "shear-driven mixing calculations are worked through together.  0 uses the "//&
-                 "whole row of a block.  This does not change answers.", &
-                 default=default_segment_width, layoutParam=.true., do_not_log=just_read)
   if (CS%niblock < 0) call MOM_error(FATAL, "KAPPA_SHEAR_NIBLOCK must be nonnegative; "//&
                                             "use 0 to select the full computational domain.")
   if (CS%njblock < 0) call MOM_error(FATAL, "KAPPA_SHEAR_NJBLOCK must be nonnegative; "//&
                                             "use 0 to select the full computational domain.")
-  if (CS%segment_width < 0) call MOM_error(FATAL, "KAPPA_SHEAR_SEGMENT_WIDTH must be nonnegative; "//&
-                                                  "use 0 to select the whole row of a block.")
   !   The vertex scheme interpolates thicknesses to the u- and v-points and then reads the j+1 and
   ! i+1 neighbours of those arrays, so consecutive blocks have to overlap by one row and one
   ! column.  That leaves niblock-1 columns and njblock-1 rows actually written per block, which is
