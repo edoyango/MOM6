@@ -1523,10 +1523,18 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   integer :: k_mix      ! The deepest interface of the columns of the block that are mixing, or 0
   logical :: any_searching ! True if any column of the block may still be searching for its time step
   logical :: any_refining  ! True if any column of the block may be refining its time step
+  logical :: any_col       ! True if any column of the block is worked on
   integer :: jj ! The block-local j-index of a row
   integer :: II, k, nz, itt, itt_dt
 
   if ((iie_blk < 1) .or. (jje_blk < 1)) return
+
+  ! There is nothing to do in a block without any columns to work on, such as one that is all land.
+  any_col = .false.
+  do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(reduce(.or.: any_col))
+    any_col = any_col .or. do_col(II,jj)
+  enddo
+  if (.not.any_col) return
 
   !$omp target enter data map(alloc: Idz, u_test, v_test, T_test, S_test, aQ, dQdz, N2, S2, h_Int, dz_Int, &
   !$omp &                            dz_h_Int, kappa_src, kappa_out, kappa_mid, kappa_pred, tke_pred, I_L2_bdry, &
