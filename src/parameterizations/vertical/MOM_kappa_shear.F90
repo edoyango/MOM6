@@ -1480,7 +1480,6 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
                         ! layer above when all the kappas below are 0 [nondim]
   real, dimension(nib,njb) :: &
     dt_rem, dt_now, dt_test, dt_inc, dt_cps, & ! Time steps of each column [T ~> s]
-    Idtt, &             ! The inverse of the time-step being tested [T-1 ~> s-1]
     dt_wt, &            ! The fractional weight of the current iteration [nondim]
     dist_from_bot, &    ! The distance from the bottom surface [Z ~> m]
     h_from_bot, &       ! The total thickness below an interface [H ~> m or kg m-2]
@@ -1499,6 +1498,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 
   real :: K_src_test    ! The shear-dependent source term in the kappa equation with a time step that is
                         ! being tested [T-1 ~> s-1]
+  real :: Idtt          ! The inverse of the time-step being tested [T-1 ~> s-1]
   real :: Ri_crit       !   The critical shear Richardson number for shear-
                         ! driven mixing [nondim]. The theoretical value is 0.25.
   real :: k0dt          ! The background diffusivity times the timestep [H Z ~> m2 or kg m-1].
@@ -1541,7 +1541,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   !$omp &                            K_Q, K_Q_tmp, local_src_avg, tol_min, tol_max, tol_chg, dist_from_top, &
   !$omp &                            h_from_top, local_src, dK, dQ, cQ, cK, c1, I_Ld2, TKE_decay, k_src, &
   !$omp &                            dQmdK, dKdQ, e1)
-  !$omp target enter data map(alloc: dt_rem, dt_now, dt_test, dt_inc, dt_cps, Idtt, dt_wt, dist_from_bot, &
+  !$omp target enter data map(alloc: dt_rem, dt_now, dt_test, dt_inc, dt_cps, dt_wt, dist_from_bot, &
   !$omp &                            h_from_bot, a_b, d1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
   !$omp &                            ks_kappa, ke_kappa, ks_c, ke_c, ks_src, ke_src, ks_kap, ke_kap, &
   !$omp &                            ks_kap_prev, ke_kap_prev, ke_tke, k_exit, active, limit_dt, searching, &
@@ -1768,12 +1768,12 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
                    ke_int=ke_kappa)
 
       any_searching = .false.
-      do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K_src_test, K)) &
+      do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K_src_test, Idtt, K)) &
                    DO_LOCALITY(reduce(.or.: any_searching))
         going(II,jj) = searching(II,jj)
         if (searching(II,jj)) then
           valid_dt(II,jj) = .true.
-          Idtt(II,jj) = 1.0 / dt_test(II,jj)
+          Idtt = 1.0 / dt_test(II,jj)
         endif
         do K=max(ks_kappa(II,jj)-1,2),min(ke_kappa(II,jj)+1,nzc(II,jj))
           if (.not.going(II,jj)) exit
@@ -1783,18 +1783,18 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
                 K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
                     ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
                 if (CS%restrictive_tolerance_check) then
-                  if ((K_src_test > min(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt(II,jj)*tol_chg(II,jj,K))) .or. &
-                      (K_src_test < max(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K)))) then
+                  if ((K_src_test > min(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
+                      (K_src_test < max(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
                     valid_dt(II,jj) = .false. ; going(II,jj) = .false.
                   endif
                 else
-                  if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt(II,jj)*tol_chg(II,jj,K))) .or. &
-                      (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K)))) then
+                  if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
+                      (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
                     valid_dt(II,jj) = .false. ; going(II,jj) = .false.
                   endif
                 endif
               else
-                if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K))) then
+                if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K))) then
                   valid_dt(II,jj) = .false. ; going(II,jj) = .false.
                 endif
               endif
@@ -1840,11 +1840,11 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
                    c1, a_b, d1, ks_c, ke_c, GV, US, nib, njb, iie_blk, jje_blk, ks_int=ks_kappa, &
                    ke_int=ke_kappa)
 
-      do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K_src_test, K))
+      do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K_src_test, Idtt, K))
         going(II,jj) = refining(II,jj)
         if (refining(II,jj)) then
           valid_dt(II,jj) = .true.
-          Idtt(II,jj) = 1.0 / (dt_test(II,jj)+dt_inc(II,jj))
+          Idtt = 1.0 / (dt_test(II,jj)+dt_inc(II,jj))
         endif
         do K=max(ks_kappa(II,jj)-1,2),min(ke_kappa(II,jj)+1,nzc(II,jj))
           if (.not.going(II,jj)) exit
@@ -1853,12 +1853,12 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
               if (N2(II,jj,K) < Ri_crit * S2(II,jj,K)) then ! Equivalent to Ri < Ri_crit.
                 K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
                     ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
-                if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt(II,jj)*tol_chg(II,jj,K))) .or. &
-                    (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K)))) then
+                if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
+                    (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
                   valid_dt(II,jj) = .false. ; going(II,jj) = .false.
                 endif
               else
-                if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt(II,jj)*tol_chg(II,jj,K))) then
+                if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K))) then
                   valid_dt(II,jj) = .false. ; going(II,jj) = .false.
                 endif
               endif
@@ -1978,7 +1978,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   !$omp &                            K_Q, K_Q_tmp, local_src_avg, tol_min, tol_max, tol_chg, dist_from_top, &
   !$omp &                            h_from_top, local_src, dK, dQ, cQ, cK, c1, I_Ld2, TKE_decay, k_src, &
   !$omp &                            dQmdK, dKdQ, e1)
-  !$omp target exit data map(delete: dt_rem, dt_now, dt_test, dt_inc, dt_cps, Idtt, dt_wt, dist_from_bot, &
+  !$omp target exit data map(delete: dt_rem, dt_now, dt_test, dt_inc, dt_cps, dt_wt, dist_from_bot, &
   !$omp &                            h_from_bot, a_b, d1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
   !$omp &                            ks_kappa, ke_kappa, ks_c, ke_c, ks_src, ke_src, ks_kap, ke_kap, &
   !$omp &                            ks_kap_prev, ke_kap_prev, ke_tke, k_exit, active, limit_dt, searching, &
