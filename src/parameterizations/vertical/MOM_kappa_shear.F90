@@ -1485,7 +1485,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
     h_from_bot, &       ! The total thickness below an interface [H ~> m or kg m-2]
     a_b, &              ! A tridiagonal coupling coefficient [H ~> m or kg m-2]
     d1, &               ! A tridiagonal variable [nondim]
-    Newton_err, Newton_test, & ! Tolerances for switching to and from Newton's method [nondim]
+    Newton_err, &       ! The tolerance for switching to Newton's method [nondim]
     cQcomp, cKcomp, &   ! 1 - cQ or 1 - cK in the tridiagonal equations [nondim]
     eden2, &            ! A term used in calculating e1 [H Z-2 ~> m-1 or kg m-4]
     ome                 ! A term used in calculating e1 [nondim]
@@ -1494,7 +1494,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
     ks_kap_prev, ke_kap_prev, ke_tke, k_exit                          ! Ranges of interfaces of each column
   logical, dimension(nib,njb) :: &
     active, limit_dt, searching, valid_dt, refining, mixing, use_col, & ! The state of each column
-    do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, going ! The state of each column
+    do_Newton, abort_Newton, within_tolerance, iterating, going ! The state of each column
 
   real :: K_src_test    ! The shear-dependent source term in the kappa equation with a time step that is
                         ! being tested [T-1 ~> s-1]
@@ -1542,11 +1542,11 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   !$omp &                            h_from_top, local_src, dK, dQ, cQ, cK, c1, I_Ld2, TKE_decay, k_src, &
   !$omp &                            dQmdK, dKdQ, e1)
   !$omp target enter data map(alloc: dt_rem, dt_now, dt_test, dt_inc, dt_cps, dt_wt, dist_from_bot, &
-  !$omp &                            h_from_bot, a_b, d1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
+  !$omp &                            h_from_bot, a_b, d1, Newton_err, cQcomp, cKcomp, eden2, ome, &
   !$omp &                            ks_kappa, ke_kappa, ks_c, ke_c, ks_src, ke_src, ks_kap, ke_kap, &
   !$omp &                            ks_kap_prev, ke_kap_prev, ke_tke, k_exit, active, limit_dt, searching, &
   !$omp &                            valid_dt, refining, mixing, use_col, do_Newton, abort_Newton, &
-  !$omp &                            within_tolerance, check_Newton, iterating, going)
+  !$omp &                            within_tolerance, iterating, going)
 
   Ri_crit = CS%Rino_crit
   k0dt = dt*CS%kappa_0
@@ -1692,8 +1692,8 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 
     call find_kappa_tke(N2, S2, kappa, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
                 K_Q, tke, kappa_out, active, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, dKdQ, e1, &
-                Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, ks_kap_prev, &
-                ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, &
+                Newton_err, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, ks_kap_prev, &
+                ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, iterating, &
                 going, nib, njb, iie_blk, jje_blk, kappa_src=kappa_src, local_src=local_src)
 
     k_lim = 0
@@ -1918,9 +1918,9 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 
     call find_kappa_tke(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
                 K_Q_tmp, tke_pred, kappa_pred, mixing, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, &
-                dKdQ, e1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, &
+                dKdQ, e1, Newton_err, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, &
                 ks_kap_prev, ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, &
-                check_Newton, iterating, going, nib, njb, iie_blk, jje_blk)
+                iterating, going, nib, njb, iie_blk, jje_blk)
 
     do concurrent (jj=1:jje_blk) DO_LOCALITY(local(K))
       do concurrent (II=1:iie_blk, mixing(II,jj))
@@ -1940,9 +1940,9 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 
     call find_kappa_tke(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
                 K_Q, tke_pred, kappa_pred, mixing, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, &
-                dKdQ, e1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, &
+                dKdQ, e1, Newton_err, cQcomp, cKcomp, eden2, ome, ks_src, ke_src, ks_kap, ke_kap, &
                 ks_kap_prev, ke_kap_prev, ke_tke, k_exit, do_Newton, abort_Newton, within_tolerance, &
-                check_Newton, iterating, going, nib, njb, iie_blk, jje_blk)
+                iterating, going, nib, njb, iie_blk, jje_blk)
 
     do concurrent (jj=1:jje_blk, II=1:iie_blk, mixing(II,jj))
       dt_wt(II,jj) = dt_now(II,jj) / dt ; dt_rem(II,jj) = dt_rem(II,jj) - dt_now(II,jj)
@@ -1979,11 +1979,11 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   !$omp &                            h_from_top, local_src, dK, dQ, cQ, cK, c1, I_Ld2, TKE_decay, k_src, &
   !$omp &                            dQmdK, dKdQ, e1)
   !$omp target exit data map(delete: dt_rem, dt_now, dt_test, dt_inc, dt_cps, dt_wt, dist_from_bot, &
-  !$omp &                            h_from_bot, a_b, d1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
+  !$omp &                            h_from_bot, a_b, d1, Newton_err, cQcomp, cKcomp, eden2, ome, &
   !$omp &                            ks_kappa, ke_kappa, ks_c, ke_c, ks_src, ke_src, ks_kap, ke_kap, &
   !$omp &                            ks_kap_prev, ke_kap_prev, ke_tke, k_exit, active, limit_dt, searching, &
   !$omp &                            valid_dt, refining, mixing, use_col, do_Newton, abort_Newton, &
-  !$omp &                            within_tolerance, check_Newton, iterating, going)
+  !$omp &                            within_tolerance, iterating, going)
 
 end subroutine kappa_shear_block
 
@@ -2204,9 +2204,9 @@ end subroutine calculate_projected_state
 !! iterations of each column in block-sized work arrays.
 subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, &
                       nzc, CS, GV, US, K_Q, tke, kappa, use_col, aQ, dQdz, dK, dQ, cQ, cK, I_Ld2, TKE_decay, &
-                      k_src, dQmdK, dKdQ, e1, Newton_err, Newton_test, cQcomp, cKcomp, eden2, ome, &
+                      k_src, dQmdK, dKdQ, e1, Newton_err, cQcomp, cKcomp, eden2, ome, &
                       ks_src, ke_src, ks_kappa, ke_kappa, ks_kappa_prev, ke_kappa_prev, ke_tke, k_exit, &
-                      do_Newton, abort_Newton, within_tolerance, check_Newton, iterating, going, &
+                      do_Newton, abort_Newton, within_tolerance, iterating, going, &
                       nib, njb, iie_blk, jje_blk, kappa_src, local_src)
   type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
   type(unit_scale_type),   intent(in) :: US  !< A dimensional unit scaling type
@@ -2284,9 +2284,6 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
                 intent(inout) :: Newton_err !< Work space for the tolerance for max_err that determines when to
                                           !! start using Newton's method [nondim]
   real, dimension(nib,njb), &
-                intent(inout) :: Newton_test !< Work space for the tolerance that is used in the test for
-                                          !! switching to or from Newton's method [nondim]
-  real, dimension(nib,njb), &
                 intent(inout) :: cQcomp   !< Work space for 1 - cQ in the tridiagonal equations [nondim]
   real, dimension(nib,njb), &
                 intent(inout) :: cKcomp   !< Work space for 1 - cK in the tridiagonal equations [nondim]
@@ -2317,9 +2314,6 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
                 intent(inout) :: abort_Newton !< Work space for whether Newton's method has encountered a 0 pivot
   logical, dimension(nib,njb), &
                 intent(inout) :: within_tolerance !< Work space for whether all interfaces are within tolerance
-  logical, dimension(nib,njb), &
-                intent(inout) :: check_Newton !< Work space for whether a column tests for the use of Newton's
-                                          !! method in its convergence test
   logical, dimension(nib,njb), &
                 intent(inout) :: iterating !< Work space for whether a column is still iterating
   logical, dimension(nib,njb), &
@@ -2372,6 +2366,9 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
   logical, parameter :: tke_noflux_top_BC = .false.    ! that are applied to the TKE equations.
   logical :: fail_N, fail_t, fail_Q ! True if a column fails the Newton, the tolerance or the TKE test at a level
   logical :: dN         ! True if a column is using Newton's method on entry to the tests at a level
+  logical :: check_Newton ! True if a column tests for the use of Newton's method in its convergence test
+  real :: Newton_test   ! The tolerance that is used in the test for switching to or from Newton's
+                        ! method [nondim]
   logical :: any_iterating ! True if any column of the block is still iterating
   integer :: k_lo, k_hi ! The range of interfaces worked on by any column of the block in a loop
   integer :: nz_max     ! The largest number of layers of the columns worked on
@@ -2895,56 +2892,47 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
     enddo
 
     ! Test kappa for convergence...
-    k_lo = nz_max+1 ; k_hi = 0
-    do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(reduce(min: k_lo)) DO_LOCALITY(reduce(max: k_hi))
-      check_Newton(II,jj) = .false.
+    do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K)) &
+                 DO_LOCALITY(local(Newton_test, kappa_mean, fail_t, fail_N, fail_Q, dN, check_Newton))
+      check_Newton = .false.
       going(II,jj) = iterating(II,jj)
       if (iterating(II,jj)) then
         if ((tol_err < Newton_err(II,jj)) .and. (.not.abort_Newton(II,jj))) then
           !  A lower tolerance is used to switch to Newton's method than to switch back.
-          check_Newton(II,jj) = .true.
-          Newton_test(II,jj) = Newton_err(II,jj) ; if (do_Newton(II,jj)) Newton_test(II,jj) = 2.0*Newton_err(II,jj)
+          check_Newton = .true.
+          Newton_test = Newton_err(II,jj) ; if (do_Newton(II,jj)) Newton_test = 2.0*Newton_err(II,jj)
           within_tolerance(II,jj) = .true. ; do_Newton(II,jj) = .true.
         else  ! Newton's method will not be used again, so no need to check.
           within_tolerance(II,jj) = .true.
         endif
       endif
-      if (going(II,jj)) then
-        k_lo = min(k_lo, min(ks_kappa(II,jj),ks_kappa_prev(II,jj)))
-        k_hi = max(k_hi, max(ke_kappa(II,jj),ke_kappa_prev(II,jj)))
-      endif
-    enddo
-    if (k_lo <= k_hi) then
-      do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K)) &
-                   DO_LOCALITY(local(kappa_mean, fail_t, fail_N, fail_Q, dN))
-        do K=k_lo,k_hi
-          if (.not.going(II,jj)) exit
-          if (going(II,jj) .and. (K >= min(ks_kappa(II,jj),ks_kappa_prev(II,jj))) .and. &
-              (K <= max(ke_kappa(II,jj),ke_kappa_prev(II,jj)))) then
-            ! A column is still going when it gets here, and each exit of the tests below ends its scan, so the
-            ! outcomes are evaluated for every column and combined by logic that gives the same state as leaving
-            ! the scan at the first failed test, which lets the loop over columns vectorize.
-            kappa_mean = kappa0 + (kappa(II,jj,K) - 0.5*dK(II,jj,K))
-            fail_t = (abs(dK(II,jj,K)) > tol_err * kappa_mean)
-            if (check_Newton(II,jj)) then
-              fail_N = (abs(dK(II,jj,K)) > Newton_test(II,jj) * kappa_mean)
-              fail_Q = (abs(dQ(II,jj,K)) > Newton_test(II,jj)*(tke(II,jj,K) - 0.5*dQ(II,jj,K)))
-              dN = do_Newton(II,jj)
-              ! Test dQ unless the dK test has already ended this column's scan.
-              fail_Q = fail_Q .and. .not.(fail_N .or. (fail_t .and. .not.dN))
-              abort_Newton(II,jj) = abort_Newton(II,jj) .or. (dN .and. (fail_N .or. fail_Q))
-              within_tolerance(II,jj) = within_tolerance(II,jj) .and. .not.(fail_N .or. fail_t)
-              do_Newton(II,jj) = dN .and. .not.(fail_N .or. fail_Q)
-              going(II,jj) = .not.(fail_N .or. (fail_t .and. .not.dN) .or. &
-                                   (fail_Q .and. .not.within_tolerance(II,jj)))
-            else
-              within_tolerance(II,jj) = within_tolerance(II,jj) .and. .not.fail_t
-              going(II,jj) = .not.fail_t
-            endif
+      do K=min(ks_kappa(II,jj),ks_kappa_prev(II,jj)),max(ke_kappa(II,jj),ke_kappa_prev(II,jj))
+        if (.not.going(II,jj)) exit
+        if (going(II,jj) .and. (K >= min(ks_kappa(II,jj),ks_kappa_prev(II,jj))) .and. &
+            (K <= max(ke_kappa(II,jj),ke_kappa_prev(II,jj)))) then
+          ! A column is still going when it gets here, and each exit of the tests below ends its scan, so the
+          ! outcomes are evaluated for every column and combined by logic that gives the same state as leaving
+          ! the scan at the first failed test, which lets the loop over columns vectorize.
+          kappa_mean = kappa0 + (kappa(II,jj,K) - 0.5*dK(II,jj,K))
+          fail_t = (abs(dK(II,jj,K)) > tol_err * kappa_mean)
+          if (check_Newton) then
+            fail_N = (abs(dK(II,jj,K)) > Newton_test * kappa_mean)
+            fail_Q = (abs(dQ(II,jj,K)) > Newton_test*(tke(II,jj,K) - 0.5*dQ(II,jj,K)))
+            dN = do_Newton(II,jj)
+            ! Test dQ unless the dK test has already ended this column's scan.
+            fail_Q = fail_Q .and. .not.(fail_N .or. (fail_t .and. .not.dN))
+            abort_Newton(II,jj) = abort_Newton(II,jj) .or. (dN .and. (fail_N .or. fail_Q))
+            within_tolerance(II,jj) = within_tolerance(II,jj) .and. .not.(fail_N .or. fail_t)
+            do_Newton(II,jj) = dN .and. .not.(fail_N .or. fail_Q)
+            going(II,jj) = .not.(fail_N .or. (fail_t .and. .not.dN) .or. &
+                                 (fail_Q .and. .not.within_tolerance(II,jj)))
+          else
+            within_tolerance(II,jj) = within_tolerance(II,jj) .and. .not.fail_t
+            going(II,jj) = .not.fail_t
           endif
-        enddo
+        endif
       enddo
-    endif
+    enddo
 
     k_hi = 0
     do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(reduce(max: k_hi))
