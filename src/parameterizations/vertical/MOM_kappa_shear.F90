@@ -2453,14 +2453,10 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
       ke_tke_max = max(ke_tke_max, ke_tke(II,jj))
     enddo
     ! aQ is the coupling between adjacent interfaces [Z T-1 ~> m s-1].
-    do concurrent (k=1:min(ke_tke_max,nz_max), jj=1:jje_blk, II=1:iie_blk, &
-                   iterating(II,jj) .and. .not.do_Newton(II,jj) .and. (k <= ke_tke(II,jj)) .and. &
-                   (k <= nzc(II,jj)))
-      aQ(II,jj,k) = (0.5*(kappa(II,jj,K)+kappa(II,jj,K+1)) + kappa0) * Idz(II,jj,k)
-    enddo
     do concurrent (jj=1:jje_blk) DO_LOCALITY(local(K))
       do concurrent (II=1:iie_blk, iterating(II,jj) .and. .not.do_Newton(II,jj)) &
                    DO_LOCALITY(local(tke_src, bQd1, bQ))
+        aQ(II,jj,1) = (0.5*(kappa(II,jj,1)+kappa(II,jj,2)) + kappa0) * Idz(II,jj,1)
         dQ(II,jj,1) = -TKE(II,jj,1)
         if (tke_noflux_top_BC) then
           tke_src = dz_h_Int(II,jj,1)*kappa0*S2(II,jj,1) + q0 * TKE_decay(II,jj,1) ! Uses that kappa(1) = 0
@@ -2475,6 +2471,7 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
       do K=2,ke_tke_max-1
         do concurrent (II=1:iie_blk, iterating(II,jj) .and. .not.do_Newton(II,jj) .and. &
                        (K <= ke_tke(II,jj)-1)) DO_LOCALITY(local(tke_src, bQd1, bQ))
+          aQ(II,jj,k) = (0.5*(kappa(II,jj,K)+kappa(II,jj,K+1)) + kappa0) * Idz(II,jj,k)
           dQ(II,jj,K) = -TKE(II,jj,K)
           tke_src = dz_h_Int(II,jj,K)*(kappa(II,jj,K) + kappa0)*S2(II,jj,K) + q0*TKE_decay(II,jj,K)
           bQd1 = h_Int(II,jj,K)*(TKE_decay(II,jj,K) + dz_h_Int(II,jj,K)*N2(II,jj,K)*K_Q(II,jj,K)) + &
@@ -2503,6 +2500,7 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
             tke(II,jj,K) = max(TKE_min, bQ * (h_Int(II,jj,K)*tke_src + aQ(II,jj,k-1)*tke(II,jj,K-1)))
             dQ(II,jj,K) = tke(II,jj,K) + dQ(II,jj,K)
           else
+            aQ(II,jj,k) = (0.5*(kappa(II,jj,K)+kappa(II,jj,K+1)) + kappa0) * Idz(II,jj,k)
             bQ = 1.0 / ((h_Int(II,jj,K)*TKE_decay(II,jj,K) + cQcomp(II,jj)*aQ(II,jj,k-1)) + aQ(II,jj,k))
             cQ(II,jj,K+1) = aQ(II,jj,k) * bQ
             ! Account for all changes deeper in the water column.
