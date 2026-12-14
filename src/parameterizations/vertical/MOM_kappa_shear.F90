@@ -1732,21 +1732,24 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
     ! The local sources of kappa are only needed in the columns that limit their time step, which all have
     ! sources, so the source term for kappa there is k_src from find_kappa_tke, and the tolerances are only
     ! needed at the interfaces that the search for the time step tests.
-    do concurrent (K=2:k_lim, jj=1:jje_blk, II=1:iie_blk, limit_dt(II,jj) .and. (K <= nzc(II,jj))) &
-                 DO_LOCALITY(local(diffusive_src, chg_by_k0))
-      diffusive_src = Idz(II,jj,k-1)*(kappa_out(II,jj,K-1)-kappa_out(II,jj,K)) + &
-                      Idz(II,jj,k)*(kappa_out(II,jj,K+1)-kappa_out(II,jj,K))
-      chg_by_k0 = CS%kappa_0 * ((Idz(II,jj,k-1)+Idz(II,jj,k)) / h_Int(II,jj,K) + I_Ld2(II,jj,K))
-      if (diffusive_src <= 0.0) then
-        local_src(II,jj,K) = k_src(II,jj,K) + chg_by_k0
-      else
-        local_src(II,jj,K) = (k_src(II,jj,K) + chg_by_k0) + diffusive_src / h_Int(II,jj,K)
-      endif
-      if ((K >= ks_kappa(II,jj)-1) .and. (K <= ke_kappa(II,jj)+1)) then
-        tol_max(II,jj,K) = k_src(II,jj,K) + tol_dksrc * local_src(II,jj,K)
-        tol_min(II,jj,K) = k_src(II,jj,K) - tol_dksrc_low * local_src(II,jj,K)
-        tol_chg(II,jj,K) = tol2 * local_src_avg(II,jj,K)
-      endif
+    do concurrent (jj=1:jje_blk, II=1:iie_blk, limit_dt(II,jj)) DO_LOCALITY(local(K, diffusive_src, chg_by_k0))
+      ! Vectorizing this loop over layers would gather values from layers that are far apart in memory.
+      !DIR$ NOVECTOR
+      do K=2,nzc(II,jj)
+        diffusive_src = Idz(II,jj,k-1)*(kappa_out(II,jj,K-1)-kappa_out(II,jj,K)) + &
+                        Idz(II,jj,k)*(kappa_out(II,jj,K+1)-kappa_out(II,jj,K))
+        chg_by_k0 = CS%kappa_0 * ((Idz(II,jj,k-1)+Idz(II,jj,k)) / h_Int(II,jj,K) + I_Ld2(II,jj,K))
+        if (diffusive_src <= 0.0) then
+          local_src(II,jj,K) = k_src(II,jj,K) + chg_by_k0
+        else
+          local_src(II,jj,K) = (k_src(II,jj,K) + chg_by_k0) + diffusive_src / h_Int(II,jj,K)
+        endif
+        if ((K >= ks_kappa(II,jj)-1) .and. (K <= ke_kappa(II,jj)+1)) then
+          tol_max(II,jj,K) = k_src(II,jj,K) + tol_dksrc * local_src(II,jj,K)
+          tol_min(II,jj,K) = k_src(II,jj,K) - tol_dksrc_low * local_src(II,jj,K)
+          tol_chg(II,jj,K) = tol2 * local_src_avg(II,jj,K)
+        endif
+      enddo
     enddo
 
     ! Only the columns that limit their time step search for it.
@@ -2785,6 +2788,8 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
 
     ! A column that stopped iterating just after it abandoned Newton's method still needs K_Q.
     if (KQ_stale) then
+      ! Vectorizing this loop over layers would gather values from layers that are far apart in memory.
+      !DIR$ NOVECTOR
       do K=2,nzc(II,jj)
         K_Q(II,jj,K) = kappa(II,jj,K) / max(TKE(II,jj,K), TKE_min)
       enddo
