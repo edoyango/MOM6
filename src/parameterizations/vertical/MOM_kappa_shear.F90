@@ -2069,8 +2069,8 @@ subroutine calculate_projected_state(kappa, u0, v0, T0, S0, dt, nzc, dz, I_dz_in
       T_n = (b1 * dz(II,jj,kt))*T0(II,jj,kt) ; S_n = (b1 * dz(II,jj,kt))*S0(II,jj,kt)
       u(II,jj,kt) = u_n ; v(II,jj,kt) = v_n ; T(II,jj,kt) = T_n ; Sal(II,jj,kt) = S_n
       ! The values in the layer above are carried in u_n, v_n, T_n and S_n.
-      do K=kt_min+1,kb_max-1
-        if (K <= kt) cycle ; if (K >= kb) exit
+      do K=kt_min+1,kb-1
+        if (K <= kt) cycle
         a_a = a_b_c
         a_b_c = dt(II,jj)*(kappa(II,jj,K+1)*I_dz_int(II,jj,K+1))
         bd1 = dz(II,jj,k) + d1_c*a_a
@@ -2107,8 +2107,8 @@ subroutine calculate_projected_state(kappa, u0, v0, T0, S0, dt, nzc, dz, I_dz_in
 
       ! The values in the layer below are carried in u_n, v_n, T_n and S_n.
       u_n = u(II,jj,kb) ; v_n = v(II,jj,kb) ; T_n = T(II,jj,kb) ; S_n = Sal(II,jj,kb)
-      do k=kb_max-1,kt_min,-1
-        if (k >= kb) cycle ; if (k < kt) exit
+      do k=kb_max-1,kt,-1
+        if (k >= kb) cycle
         u_k = u(II,jj,k) + c1(II,jj,k+1)*u_n
         v_k = v(II,jj,k) + c1(II,jj,k+1)*v_n
         if (abs(u_k) < vel_under) u_k = 0.0
