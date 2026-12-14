@@ -2444,10 +2444,7 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
         else
           dQ(II,jj,1) = 0.0 ; cQ(II,jj,2) = 0.0 ; cQcomp = 1.0 ; dQmdK(II,jj,2) = 0.0
         endif
-      endif
-      do K=2,nzc(II,jj)
-        if (.not.going) exit
-        if (going) then
+        do K=2,nzc(II,jj)
           I_Q = 1.0 / TKE(II,jj,K)
           I_Ld2(II,jj,K) = (N2(II,jj,K)*Ilambda2 + f2(II,jj)) * dz_h_Int(II,jj,K)*I_Q + I_L2_bdry(II,jj,K)
 
@@ -2459,7 +2456,7 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
           ! Otherwise do not use Newton's method.
           decay_term_k = -Idz(II,jj,k-1)*dQmdK(II,jj,K)*dKdQ(II,jj,K-1) + h_Int(II,jj,K)*I_Ld2(II,jj,K)
           if (decay_term_k < 0.0) then
-            abort_Newton = .true. ; going = .false. ; cycle
+            abort_Newton = .true. ; exit
           endif
           bK = 1.0 / (Idz(II,jj,k) + Idz(II,jj,k-1)*cKcomp + decay_term_k)
 
@@ -2499,7 +2496,7 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
           decay_term_Q = h_Int(II,jj,K)*TKE_decay(II,jj,K) - dQdz_km1*dKdQ(II,jj,K-1)*cQ(II,jj,K) - &
                          v2*dKdQ(II,jj,K)
           if (decay_term_Q < 0.0) then
-            abort_Newton = .true. ; going = .false. ; cycle
+            abort_Newton = .true. ; exit
           endif
           bQ = 1.0 / (aQ_k + (cQcomp*aQ_km1 + decay_term_Q))
 
@@ -2515,10 +2512,10 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
           if ((itt > 1) .and. (K > ke_src(II,jj)) .and. (dK(II,jj,K) == 0.0) .and. &
               ((kappa(II,jj,K) + kappa(II,jj,K+1)) == 0.0)) then
           ! Could also do  .and. (bQ*abs(tke_src) < roundoff*TKE(K)) then
-            ke_kappa = k-1 ; going = .false.
+            ke_kappa = k-1 ; exit
           endif
-        endif
-      enddo
+        enddo
+      endif
 
       going = .false.
       if (iterating .and. do_Newton) then
@@ -2660,26 +2657,21 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
           endif
         endif
       endif
-      going = (k_exit > 0)
-      ! Adjust TKE deeper in the water column in case ke_tke increases.
-      ! This might not be strictly necessary?
-      do K=ke_tke+1,nzc(II,jj)+1
-        if (.not.going) exit
-        dQ(II,jj,K) = e1(II,jj,K)*dQ(II,jj,K-1)
-        tke(II,jj,K) = max(tke(II,jj,K) + dQ(II,jj,K), TKE_min)
-        if (abs(dQ(II,jj,K)) < roundoff*tke(II,jj,K)) then
-          k_exit = K ; going = .false.
-        endif
-      enddo
-      going = (k_exit > 0)
-      do K2=k_exit+1,nzc(II,jj)
-        if (.not.going) exit
-        if (dQ(II,jj,K2) == 0.0) then
-          going = .false.
-        else
+      if (k_exit > 0) then
+        ! Adjust TKE deeper in the water column in case ke_tke increases.
+        ! This might not be strictly necessary?
+        do K=ke_tke+1,nzc(II,jj)+1
+          dQ(II,jj,K) = e1(II,jj,K)*dQ(II,jj,K-1)
+          tke(II,jj,K) = max(tke(II,jj,K) + dQ(II,jj,K), TKE_min)
+          if (abs(dQ(II,jj,K)) < roundoff*tke(II,jj,K)) then
+            k_exit = K ; exit
+          endif
+        enddo
+        do K2=k_exit+1,nzc(II,jj)
+          if (dQ(II,jj,K2) == 0.0) exit
           dQ(II,jj,K2) = 0.0
-        endif
-      enddo
+        enddo
+      endif
       if (iterating .and. .not.do_Newton) then
         do K=ke_tke-1,1,-1
           tke(II,jj,K) = max(tke(II,jj,K) + cQ(II,jj,K+1)*tke(II,jj,K+1), TKE_min)
@@ -2694,16 +2686,12 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
       ! ----------------------------------------------------
       ! Calculate kappa, here defined at interfaces.
       ! ----------------------------------------------------
-      going = (iterating .and. .not.do_Newton)
-      if (going) then
+      if (iterating .and. .not.do_Newton) then
         ke_kappa_prev = ke_kappa ; ks_kappa_prev = ks_kappa
 
         dK(II,jj,1) = 0.0 ! kappa takes boundary values of 0.
         cK(II,jj,2) = 0.0 ; cKcomp = 1.0
-      endif
-      do K=2,nzc(II,jj)
-        if (.not.going) exit
-        if (going) then
+        do K=2,nzc(II,jj)
           dK(II,jj,K) = -kappa(II,jj,K)
           I_Ld2(II,jj,K) = dz_h_Int(II,jj,K)*(N2(II,jj,K)*Ilambda2 + f2(II,jj)) / tke(II,jj,K) + I_L2_bdry(II,jj,K)
           bKd1 = h_Int(II,jj,K)*I_Ld2(II,jj,K) + cKcomp*Idz(II,jj,k-1)
@@ -2716,15 +2704,12 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
           if (kappa(II,jj,K) < cKcomp*kappa_trunc) then
             kappa(II,jj,K) = 0.0
             if (K > ke_src(II,jj)) then
-              ke_kappa = k-1 ; K_Q(II,jj,K) = 0.0 ; going = .false.
+              ke_kappa = k-1 ; K_Q(II,jj,K) = 0.0 ; exit
             endif
           elseif (kappa(II,jj,K) < 2.0*cKcomp*kappa_trunc) then
             kappa(II,jj,K) = 2.0 * (kappa(II,jj,K) - cKcomp*kappa_trunc)
           endif
-        endif
-      enddo
-      going = (iterating .and. .not.do_Newton)
-      if (going) then
+        enddo
         kb = ke_kappa
         K_Q(II,jj,kb) = kappa(II,jj,kb) / tke(II,jj,kb)
         dK(II,jj,kb) = dK(II,jj,kb) + kappa(II,jj,kb)
@@ -2733,16 +2718,13 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
           if (itt > 1) dK(II,jj,K) = -kappa(II,jj,K)
           kappa(II,jj,K) = 0.0 ; K_Q(II,jj,K) = 0.0
         enddo
-      endif
-      do K=ke_kappa-1,2,-1
-        if (.not.going) exit
-        if (going) then
+        do K=ke_kappa-1,2,-1
           kappa(II,jj,K) = kappa(II,jj,K) + cK(II,jj,K+1)*kappa(II,jj,K+1)
           ! Neglect values that are smaller than kappa_trunc.
           if (kappa(II,jj,K) <= kappa_trunc) then
             kappa(II,jj,K) = 0.0
             if (K < ks_src(II,jj)) then
-              ks_kappa = k+1 ; K_Q(II,jj,K) = 0.0 ; going = .false. ; cycle
+              ks_kappa = k+1 ; K_Q(II,jj,K) = 0.0 ; exit
             endif
           elseif (kappa(II,jj,K) < 2.0*kappa_trunc) then
             kappa(II,jj,K) = 2.0 * (kappa(II,jj,K) - kappa_trunc)
@@ -2750,9 +2732,7 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
 
           dK(II,jj,K) = dK(II,jj,K) + kappa(II,jj,K)
           K_Q(II,jj,K) = kappa(II,jj,K) / tke(II,jj,K)
-        endif
-      enddo
-      if (iterating .and. .not.do_Newton) then
+        enddo
         do K=ks_kappa_prev,ks_kappa-2
           kappa(II,jj,K) = 0.0 ; K_Q(II,jj,K) = 0.0
         enddo
