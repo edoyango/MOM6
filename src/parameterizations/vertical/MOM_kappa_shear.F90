@@ -1454,7 +1454,6 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
     dz_Int, &           ! The vertical distance with the space surrounding an interface [Z ~> m]
     dz_h_Int, &         ! The ratio of the vertical distances to the thickness around an interface
                         ! [Z H-1 ~> nondim or m3 kg-1]
-    kappa_src, &        ! The shear-dependent source term in the kappa equation [T-1 ~> s-1]
     kappa_out, kappa_mid, kappa_pred, & ! Estimates of kappa [H Z T-1 ~> m2 s-1 or Pa s]
     tke_pred, &         ! The value of TKE from a predictor step [Z2 T-2 ~> m2 s-2]
     I_L2_bdry, &        ! The inverse of the squared distances to the boundaries [H-1 Z-1 ~> m-2 or m kg-1]
@@ -1501,6 +1500,9 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   real :: tol2          ! The tolerance for the change in the kappa source within an iteration
                         ! relative to the average local source over previous iterations [nondim].
   real :: tol_dksrc_low ! The tolerance for the fractional decrease in ksrc
+  real :: diffusive_src ! The diffusive source in the kappa equation [H T-1 ~> m s-1 or kg m-2 s-1]
+  real :: chg_by_k0     ! The value of k_src that leads to an increase of
+                        ! kappa_0 if only the diffusive term is a sink [T-1 ~> s-1]
                         ! within an iteration [nondim].  0 < tol_dksrc_low < 1.
   real :: Norm          ! A factor that normalizes two weights to 1 [H-2 ~> m-2 or m4 kg-2].
   real :: wt_a          ! The fraction of a layer thickness identified with the interface
@@ -1530,7 +1532,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   if (.not.any_col) return
 
   !$omp target enter data map(alloc: Idz, u_test, v_test, T_test, S_test, N2, S2, h_Int, dz_Int, &
-  !$omp &                            dz_h_Int, kappa_src, kappa_out, kappa_mid, kappa_pred, tke_pred, I_L2_bdry, &
+  !$omp &                            dz_h_Int, kappa_out, kappa_mid, kappa_pred, tke_pred, I_L2_bdry, &
   !$omp &                            K_Q, K_Q_tmp, local_src_avg, tol_min, tol_max, tol_chg, dist_from_top, &
   !$omp &                            h_from_top, local_src, dK, dQ, cQ, cK, c1, I_Ld2, TKE_decay, k_src, &
   !$omp &                            dQmdK, dKdQ, e1)
@@ -1682,7 +1684,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 
     call find_kappa_tke(N2, S2, kappa, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
                 K_Q, tke, kappa_out, active, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, dKdQ, e1, &
-                eden2, ome, ks_src, ke_src, nib, njb, iie_blk, jje_blk, kappa_src=kappa_src, local_src=local_src)
+                eden2, ome, ks_src, ke_src, nib, njb, iie_blk, jje_blk, .true.)
 
     k_lim = 0
     do concurrent (jj=1:jje_blk, II=1:iie_blk) DO_LOCALITY(local(K)) DO_LOCALITY(reduce(max: k_lim))
@@ -1719,7 +1721,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
         if ((ke_kappa(II,jj) < ks_kappa(II,jj)) .or. (itt==CS%max_KS_it)) then
           dt_now(II,jj) = dt_rem(II,jj)
         else
-          ! Limit dt_now so that |k_src(k)-kappa_src(k)| < tol * local_src(k)
+          ! Limit dt_now so that |K_src_test(k)-k_src(k)| < tol * local_src(k)
           limit_dt(II,jj) = .true.
           dt_test(II,jj) = dt_rem(II,jj)
         endif
@@ -1727,12 +1729,24 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
       searching(II,jj) = limit_dt(II,jj)
       if (limit_dt(II,jj)) k_lim = max(k_lim, nzc(II,jj))
     enddo
-    ! The tolerances are only needed at the interfaces that the search for the time step tests.
-    do concurrent (K=2:k_lim, jj=1:jje_blk, II=1:iie_blk, limit_dt(II,jj) .and. &
-                   (K >= ks_kappa(II,jj)-1) .and. (K <= min(ke_kappa(II,jj)+1, nzc(II,jj))))
-      tol_max(II,jj,K) = kappa_src(II,jj,K) + tol_dksrc * local_src(II,jj,K)
-      tol_min(II,jj,K) = kappa_src(II,jj,K) - tol_dksrc_low * local_src(II,jj,K)
-      tol_chg(II,jj,K) = tol2 * local_src_avg(II,jj,K)
+    ! The local sources of kappa are only needed in the columns that limit their time step, which all have
+    ! sources, so the source term for kappa there is k_src from find_kappa_tke, and the tolerances are only
+    ! needed at the interfaces that the search for the time step tests.
+    do concurrent (K=2:k_lim, jj=1:jje_blk, II=1:iie_blk, limit_dt(II,jj) .and. (K <= nzc(II,jj))) &
+                 DO_LOCALITY(local(diffusive_src, chg_by_k0))
+      diffusive_src = Idz(II,jj,k-1)*(kappa_out(II,jj,K-1)-kappa_out(II,jj,K)) + &
+                      Idz(II,jj,k)*(kappa_out(II,jj,K+1)-kappa_out(II,jj,K))
+      chg_by_k0 = CS%kappa_0 * ((Idz(II,jj,k-1)+Idz(II,jj,k)) / h_Int(II,jj,K) + I_Ld2(II,jj,K))
+      if (diffusive_src <= 0.0) then
+        local_src(II,jj,K) = k_src(II,jj,K) + chg_by_k0
+      else
+        local_src(II,jj,K) = (k_src(II,jj,K) + chg_by_k0) + diffusive_src / h_Int(II,jj,K)
+      endif
+      if ((K >= ks_kappa(II,jj)-1) .and. (K <= ke_kappa(II,jj)+1)) then
+        tol_max(II,jj,K) = k_src(II,jj,K) + tol_dksrc * local_src(II,jj,K)
+        tol_min(II,jj,K) = k_src(II,jj,K) - tol_dksrc_low * local_src(II,jj,K)
+        tol_chg(II,jj,K) = tol2 * local_src_avg(II,jj,K)
+      endif
     enddo
 
     ! Only the columns that limit their time step search for it.
@@ -1771,18 +1785,18 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
             K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
                 ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
             if (CS%restrictive_tolerance_check) then
-              if ((K_src_test > min(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
-                  (K_src_test < max(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
+              if ((K_src_test > min(tol_max(II,jj,K), k_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
+                  (K_src_test < max(tol_min(II,jj,K), k_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
                 valid_dt(II,jj) = .false. ; going(II,jj) = .false.
               endif
             else
-              if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
-                  (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
+              if ((K_src_test > max(tol_max(II,jj,K), k_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
+                  (K_src_test < min(tol_min(II,jj,K), k_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
                 valid_dt(II,jj) = .false. ; going(II,jj) = .false.
               endif
             endif
           else
-            if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K))) then
+            if (0.0 < min(tol_min(II,jj,K), k_src(II,jj,K) - Idtt*tol_chg(II,jj,K))) then
               valid_dt(II,jj) = .false. ; going(II,jj) = .false.
             endif
           endif
@@ -1837,12 +1851,12 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
           if (N2(II,jj,K) < Ri_crit * S2(II,jj,K)) then ! Equivalent to Ri < Ri_crit.
             K_src_test = (2.0 * CS%Shearmix_rate * sqrt(S2(II,jj,K))) * &
                 ((Ri_crit*S2(II,jj,K) - N2(II,jj,K)) / (Ri_crit*S2(II,jj,K) + CS%FRi_curvature*N2(II,jj,K)))
-            if ((K_src_test > max(tol_max(II,jj,K), kappa_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
-                (K_src_test < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
+            if ((K_src_test > max(tol_max(II,jj,K), k_src(II,jj,K) + Idtt*tol_chg(II,jj,K))) .or. &
+                (K_src_test < min(tol_min(II,jj,K), k_src(II,jj,K) - Idtt*tol_chg(II,jj,K)))) then
               valid_dt(II,jj) = .false. ; going(II,jj) = .false.
             endif
           else
-            if (0.0 < min(tol_min(II,jj,K), kappa_src(II,jj,K) - Idtt*tol_chg(II,jj,K))) then
+            if (0.0 < min(tol_min(II,jj,K), k_src(II,jj,K) - Idtt*tol_chg(II,jj,K))) then
               valid_dt(II,jj) = .false. ; going(II,jj) = .false.
             endif
           endif
@@ -1900,7 +1914,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 
     call find_kappa_tke(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
                 K_Q_tmp, tke_pred, kappa_pred, mixing, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, &
-                dKdQ, e1, eden2, ome, ks_src, ke_src, nib, njb, iie_blk, jje_blk)
+                dKdQ, e1, eden2, ome, ks_src, ke_src, nib, njb, iie_blk, jje_blk, .false.)
 
     do concurrent (jj=1:jje_blk) DO_LOCALITY(local(K))
       do K=1,k_mix ; do concurrent (II=1:iie_blk, mixing(II,jj)) ; if (K <= nzc(II,jj)+1) then
@@ -1920,7 +1934,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
 
     call find_kappa_tke(N2, S2, kappa_out, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, nzc, CS, GV, US, &
                 K_Q, tke_pred, kappa_pred, mixing, dK, dQ, cQ, cK, I_Ld2, TKE_decay, k_src, dQmdK, &
-                dKdQ, e1, eden2, ome, ks_src, ke_src, nib, njb, iie_blk, jje_blk)
+                dKdQ, e1, eden2, ome, ks_src, ke_src, nib, njb, iie_blk, jje_blk, .false.)
 
     ! dt_rem does not change again in this iteration, so use_col and active are also updated here.
     do concurrent (jj=1:jje_blk, II=1:iie_blk)
@@ -1949,7 +1963,7 @@ subroutine kappa_shear_block(kappa, tke, dt, nzc, f2, do_col, dbuoy_dT, dbuoy_dS
   enddo ! end itt loop
 
   !$omp target exit data map(delete: Idz, u_test, v_test, T_test, S_test, N2, S2, h_Int, dz_Int, &
-  !$omp &                            dz_h_Int, kappa_src, kappa_out, kappa_mid, kappa_pred, tke_pred, I_L2_bdry, &
+  !$omp &                            dz_h_Int, kappa_out, kappa_mid, kappa_pred, tke_pred, I_L2_bdry, &
   !$omp &                            K_Q, K_Q_tmp, local_src_avg, tol_min, tol_max, tol_chg, dist_from_top, &
   !$omp &                            h_from_top, local_src, dK, dQ, cQ, cK, c1, I_Ld2, TKE_decay, k_src, &
   !$omp &                            dQmdK, dKdQ, e1)
@@ -2166,7 +2180,7 @@ end subroutine calculate_projected_state
 subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_bdry, f2, &
                       nzc, CS, GV, US, K_Q, tke, kappa, use_col, dK, dQ, cQ, cK, I_Ld2, TKE_decay, &
                       k_src, dQmdK, dKdQ, e1, eden2, ome, ks_src, ke_src, &
-                      nib, njb, iie_blk, jje_blk, kappa_src, local_src)
+                      nib, njb, iie_blk, jje_blk, all_I_Ld2)
   type(verticalGrid_type), intent(in) :: GV  !< The ocean's vertical grid structure.
   type(unit_scale_type),   intent(in) :: US  !< A dimensional unit scaling type
   type(Kappa_shear_CS),    intent(in) :: CS  !< This module's control structure.
@@ -2241,10 +2255,8 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
                 intent(inout) :: ks_src   !< Work space for the topmost interface with a nonzero source
   integer, dimension(nib,njb), &
                 intent(inout) :: ke_src   !< Work space for the bottommost interface with a nonzero source
-  real, dimension(nib,njb,SZK_(GV)+1), optional, &
-                intent(inout) :: kappa_src !< The source term for kappa [T-1 ~> s-1]
-  real, dimension(nib,njb,SZK_(GV)+1), optional, &
-                intent(inout) :: local_src !< The sum of all local sources for kappa [T-1 ~> s-1]
+  logical,      intent(in)    :: all_I_Ld2 !< If true, I_Ld2 is set at every interface on the first iteration,
+                                          !! as the local sources of kappa that are found after this call use it.
 
   ! Local variables
   real :: tke_src       ! The net source of TKE due to mixing against the shear and stratification
@@ -2268,9 +2280,6 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
   real :: kappa_trunc   ! Diffusivities smaller than this are rounded to 0 [H Z T-1 ~> m2 s-1 or Pa s]
   real :: eden1         ! A variable used in calculating e1 [H Z-2 ~> m-1 or kg m-4]
   real :: I_eden        ! The inverse of the denominator in e1 [Z2 H-1 ~> m or m4 kg-1]
-  real :: diffusive_src ! The diffusive source in the kappa equation [H T-1 ~> m s-1 or kg m-2 s-1]
-  real :: chg_by_k0     ! The value of k_src that leads to an increase of
-                        ! kappa_0 if only the diffusive term is a sink [T-1 ~> s-1]
   real :: kappa_mean    ! A mean value of kappa [H Z T-1 ~> m2 s-1 or Pa s]
   ! Temporary variables used in the Newton's method iterations.
   real :: decay_term_k  ! The decay term in the diffusivity equation [Z-1 ~> m-1]
@@ -2288,7 +2297,6 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
   logical, parameter :: tke_noflux_top_BC = .false.    ! that are applied to the TKE equations.
   real :: Newton_test   ! The tolerance that is used in the test for switching to or from Newton's
                         ! method [nondim]
-  logical :: find_local_src ! True if local_src is to be calculated
   logical :: KQ_stale   ! True if K_Q is to be recalculated from kappa and TKE before it is next used
   real :: aQ_k, aQ_km1  ! The coupling between adjacent interfaces in the TKE equations at layers k and k-1
                         ! [H T-1 ~> m s-1 or kg m-2 s-1]
@@ -2390,8 +2398,6 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
       e1(II,jj,1) = 0.0
     enddo
   enddo
-
-  find_local_src = present(local_src)
 
   ! Iterate here to convergence to within some tolerance of order tol_err.  Each column iterates as one task
   ! until it has converged, so the loop over iterations is inside the loop over columns.
@@ -2680,7 +2686,7 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
           dQ(II,jj,K) = tke(II,jj,K) + dQ(II,jj,K)
           ! On the first iteration I_Ld2 is set here at every interface, because local_src uses it below
           ! interface ke_kappa+1, where the sweep for kappa does not reach.
-          if ((itt == 1) .and. find_local_src .and. (K > 1)) &
+          if ((itt == 1) .and. all_I_Ld2 .and. (K > 1)) &
             I_Ld2(II,jj,K) = dz_h_Int(II,jj,K)*(N2(II,jj,K)*Ilambda2 + f2(II,jj)) / tke(II,jj,K) + I_L2_bdry(II,jj,K)
         enddo
       endif
@@ -2817,28 +2823,6 @@ subroutine find_kappa_tke(N2, S2, kappa_in, Idz, h_Int, dz_Int, dz_h_Int, I_L2_b
     endif
   enddo
 
-  ! The columns with sources are those with ks_src <= ke_src.
-  if (present(local_src) .or. present(kappa_src)) then
-    do concurrent (K=1:nz_max+1, jj=1:jje_blk, II=1:iie_blk, use_col(II,jj) .and. (K <= nzc(II,jj)+1)) &
-                   DO_LOCALITY(local(diffusive_src, chg_by_k0))
-      if ((K == 1) .or. (K == nzc(II,jj)+1) .or. .not.(ks_src(II,jj) <= ke_src(II,jj))) then
-        if (present(kappa_src)) kappa_src(II,jj,K) = 0.0
-        if (present(local_src)) local_src(II,jj,K) = 0.0
-      elseif (present(local_src)) then
-        if (present(kappa_src)) kappa_src(II,jj,K) = K_src(II,jj,K)
-        diffusive_src = Idz(II,jj,k-1)*(kappa(II,jj,K-1)-kappa(II,jj,K)) + &
-                        Idz(II,jj,k)*(kappa(II,jj,K+1)-kappa(II,jj,K))
-        chg_by_k0 = kappa0 * ((Idz(II,jj,k-1)+Idz(II,jj,k)) / h_Int(II,jj,K) + I_Ld2(II,jj,K))
-        if (diffusive_src <= 0.0) then
-          local_src(II,jj,K) = K_src(II,jj,K) + chg_by_k0
-        else
-          local_src(II,jj,K) = (K_src(II,jj,K) + chg_by_k0) + diffusive_src / h_Int(II,jj,K)
-        endif
-      else
-        kappa_src(II,jj,K) = K_src(II,jj,K)
-      endif
-    enddo
-  endif
 end subroutine find_kappa_tke
 
 !> This subroutine initializes the parameters that regulate shear-driven mixing
