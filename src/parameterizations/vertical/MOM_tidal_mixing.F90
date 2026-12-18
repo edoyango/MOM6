@@ -1748,22 +1748,22 @@ subroutine setup_tidal_diagnostics(G, GV, CS)
   isd = G%isd ; ied = G%ied ; jsd = G%jsd ; jed = G%jed ; nz = GV%ke
 
   if ((CS%id_Kd_itidal > 0) .or. (CS%id_Kd_Itidal_work > 0)) &
-    allocate(CS%dd%Kd_itidal(isd:ied,jsd:jed,nz+1), source=0.0)
+    allocate(CS%dd%Kd_itidal(isd:ied,jsd:jed,nz+1))
   if ((CS%id_Kd_lowmode > 0) .or. (CS%id_Kd_lowmode_work > 0)) &
     allocate(CS%dd%Kd_lowmode(isd:ied,jsd:jed,nz+1), source=0.0)
-  if (CS%id_Fl_itidal > 0) allocate(CS%dd%Fl_itidal(isd:ied,jsd:jed,nz+1), source=0.0)
+  if (CS%id_Fl_itidal > 0) allocate(CS%dd%Fl_itidal(isd:ied,jsd:jed,nz+1))
   if (CS%id_Fl_lowmode > 0) allocate(CS%dd%Fl_lowmode(isd:ied,jsd:jed,nz+1), source=0.0)
-  if (CS%id_Polzin_decay_scale > 0) allocate(CS%dd%Polzin_decay_scale(isd:ied,jsd:jed), source=0.0)
-  if (CS%id_N2_bot > 0) allocate(CS%dd%N2_bot(isd:ied,jsd:jed), source=0.0)
-  if (CS%id_N2_meanz > 0) allocate(CS%dd%N2_meanz(isd:ied,jsd:jed), source=0.0)
+  if (CS%id_Polzin_decay_scale > 0) allocate(CS%dd%Polzin_decay_scale(isd:ied,jsd:jed))
+  if (CS%id_N2_bot > 0) allocate(CS%dd%N2_bot(isd:ied,jsd:jed))
+  if (CS%id_N2_meanz > 0) allocate(CS%dd%N2_meanz(isd:ied,jsd:jed))
   if (CS%id_Polzin_decay_scale_scaled > 0) &
-    allocate(CS%dd%Polzin_decay_scale_scaled(isd:ied,jsd:jed), source=0.0)
+    allocate(CS%dd%Polzin_decay_scale_scaled(isd:ied,jsd:jed))
   if ((CS%id_Kd_Niku > 0) .or. (CS%id_Kd_Niku_work > 0)) &
     allocate(CS%dd%Kd_Niku(isd:ied,jsd:jed,nz+1), source=0.0)
   if (CS%id_Kd_Niku_work > 0) allocate(CS%dd%Kd_Niku_work(isd:ied,jsd:jed,nz), source=0.0)
-  if (CS%id_Kd_Itidal_work > 0) allocate(CS%dd%Kd_Itidal_work(isd:ied,jsd:jed,nz), source=0.0)
+  if (CS%id_Kd_Itidal_work > 0) allocate(CS%dd%Kd_Itidal_work(isd:ied,jsd:jed,nz))
   if (CS%id_Kd_Lowmode_Work > 0) allocate(CS%dd%Kd_Lowmode_Work(isd:ied,jsd:jed,nz), source=0.0)
-  if (CS%id_TKE_itidal > 0) allocate(CS%dd%TKE_Itidal_used(isd:ied,jsd:jed), source=0.)
+  if (CS%id_TKE_itidal > 0) allocate(CS%dd%TKE_Itidal_used(isd:ied,jsd:jed))
   ! additional diags for CVMix
   if (CS%id_N2_int > 0) allocate(CS%dd%N2_int(isd:ied,jsd:jed,nz+1), source=0.0)
   if (CS%id_Simmons_coeff > 0) then
@@ -1789,9 +1789,45 @@ subroutine setup_tidal_diagnostics(G, GV, CS)
     allocate(CS%dd%tidal_qe_md(isd:ied,jsd:jed,nz), source=0.0)
   endif
   !$omp target enter data if (CS%Polzin_itidal_only) &
-  !$omp   map(to: CS%dd%Kd_itidal, CS%dd%Kd_Itidal_work, CS%dd%Fl_itidal, CS%dd%TKE_itidal_used, &
+  !$omp   map(alloc: CS%dd%Kd_itidal, CS%dd%Kd_Itidal_work, CS%dd%Fl_itidal, CS%dd%TKE_itidal_used, &
   !$omp     CS%dd%N2_bot, CS%dd%N2_meanz, CS%dd%Polzin_decay_scale, CS%dd%Polzin_decay_scale_scaled)
+
+  ! Zero the diagnostics set by add_int_tide_diffusivity_Polzin, on the device if it is used.
+  if (allocated(CS%dd%Kd_itidal)) &
+    call zero_tidal_diag(CS%dd%Kd_itidal, size(CS%dd%Kd_itidal), CS%Polzin_itidal_only)
+  if (allocated(CS%dd%Kd_Itidal_work)) &
+    call zero_tidal_diag(CS%dd%Kd_Itidal_work, size(CS%dd%Kd_Itidal_work), CS%Polzin_itidal_only)
+  if (allocated(CS%dd%Fl_itidal)) &
+    call zero_tidal_diag(CS%dd%Fl_itidal, size(CS%dd%Fl_itidal), CS%Polzin_itidal_only)
+  if (allocated(CS%dd%TKE_itidal_used)) &
+    call zero_tidal_diag(CS%dd%TKE_itidal_used, size(CS%dd%TKE_itidal_used), CS%Polzin_itidal_only)
+  if (allocated(CS%dd%N2_bot)) &
+    call zero_tidal_diag(CS%dd%N2_bot, size(CS%dd%N2_bot), CS%Polzin_itidal_only)
+  if (allocated(CS%dd%N2_meanz)) &
+    call zero_tidal_diag(CS%dd%N2_meanz, size(CS%dd%N2_meanz), CS%Polzin_itidal_only)
+  if (allocated(CS%dd%Polzin_decay_scale)) &
+    call zero_tidal_diag(CS%dd%Polzin_decay_scale, size(CS%dd%Polzin_decay_scale), &
+                         CS%Polzin_itidal_only)
+  if (allocated(CS%dd%Polzin_decay_scale_scaled)) &
+    call zero_tidal_diag(CS%dd%Polzin_decay_scale_scaled, size(CS%dd%Polzin_decay_scale_scaled), &
+                         CS%Polzin_itidal_only)
 end subroutine setup_tidal_diagnostics
+
+!> Zero a tidal mixing diagnostic array, on the device if do_offload is true or else on the host.
+subroutine zero_tidal_diag(diag, n, do_offload)
+  integer,            intent(in)  :: n          !< The number of elements in diag
+  real, dimension(n), intent(out) :: diag       !< The diagnostic array to zero [A ~> a]
+  logical,            intent(in)  :: do_offload !< If true, zero the device copy of diag
+
+  ! Local variables
+  integer :: m
+
+  if (do_offload) then
+    do concurrent (m=1:n) ; diag(m) = 0.0 ; enddo
+  else
+    diag(:) = 0.0
+  endif
+end subroutine zero_tidal_diag
 
 !> This subroutine offers up diagnostics of the tidal mixing.
 subroutine post_tidal_diagnostics(G, GV, h ,CS)
