@@ -171,7 +171,7 @@ contains
 
 !> pass_var_3d does a halo update for a three-dimensional array.
 subroutine pass_var_3d(array, MOM_dom, sideflag, complete, position, halo, &
-                       clock)
+                       clock, omp_offload)
   real, dimension(:,:,:), intent(inout) :: array    !< The array which is having its halos points
                                                     !! exchanged.
   type(MOM_domain_type),  intent(inout) :: MOM_dom  !< The MOM_domain_type containing the mpp_domain
@@ -192,6 +192,10 @@ subroutine pass_var_3d(array, MOM_dom, sideflag, complete, position, halo, &
                                                     !! halo by default.
   integer,      optional, intent(in)    :: clock    !< The handle for a cpu time clock that should be
                                                     !! started then stopped to time this routine.
+  logical,      optional, intent(in)    :: omp_offload !< If true, array is on the GPU (mapped with
+                                                    !! OpenMP target) and its halos are updated there.
+                                                    !! All the arrays of an update that is completed
+                                                    !! later (complete=.false.) must use the same value.
 
   integer :: dirflag
   logical :: block_til_complete
@@ -206,10 +210,10 @@ subroutine pass_var_3d(array, MOM_dom, sideflag, complete, position, halo, &
   if (present(halo) .and. MOM_dom%thin_halo_updates) then
     call mpp_update_domains(array, MOM_dom%mpp_domain, flags=dirflag, &
                         complete=block_til_complete, position=position, &
-                        whalo=halo, ehalo=halo, shalo=halo, nhalo=halo)
+                        whalo=halo, ehalo=halo, shalo=halo, nhalo=halo, omp_offload=omp_offload)
   else
     call mpp_update_domains(array, MOM_dom%mpp_domain, flags=dirflag, &
-                          complete=block_til_complete, position=position)
+                          complete=block_til_complete, position=position, omp_offload=omp_offload)
   endif
 
   if (present(clock)) then ; if (clock>0) call cpu_clock_end(clock) ; endif
@@ -217,7 +221,7 @@ subroutine pass_var_3d(array, MOM_dom, sideflag, complete, position, halo, &
 end subroutine pass_var_3d
 
 !> pass_var_2d does a halo update for a two-dimensional array.
-subroutine pass_var_2d(array, MOM_dom, sideflag, complete, position, halo, inner_halo, clock)
+subroutine pass_var_2d(array, MOM_dom, sideflag, complete, position, halo, inner_halo, clock, omp_offload)
   real, dimension(:,:),  intent(inout) :: array    !< The array which is having its halos points
                                                    !! exchanged.
   type(MOM_domain_type), intent(inout) :: MOM_dom  !< The MOM_domain_type containing the mpp_domain
@@ -241,14 +245,19 @@ subroutine pass_var_2d(array, MOM_dom, sideflag, complete, position, halo, inner
                                                    !! also enforces that complete=.true.
   integer,     optional, intent(in)    :: clock    !< The handle for a cpu time clock that should be
                                                    !! started then stopped to time this routine.
+  logical,     optional, intent(in)    :: omp_offload !< If true, array is on the GPU (mapped with
+                                                   !! OpenMP target) and its halos are updated there.
+                                                   !! All the arrays of an update that is completed
+                                                   !! later (complete=.false.) must use the same value.
 
   ! Local variables
-  real, allocatable, dimension(:,:) :: tmp
+  real, allocatable, dimension(:,:) :: tmp ! A copy of array, in the same arbitrary units [A]
   integer :: pos, i_halo, j_halo
   integer :: isc, iec, jsc, jec, isd, ied, jsd, jed, IscB, IecB, JscB, JecB
   integer :: inner, i, j, isfw, iefw, isfe, iefe, jsfs, jefs, jsfn, jefn
   integer :: dirflag
   logical :: block_til_complete
+  logical :: on_device ! If true, array is on the GPU and tmp is used there too.
 
   if (present(clock)) then ; if (clock>0) call cpu_clock_begin(clock) ; endif
 
@@ -256,21 +265,24 @@ subroutine pass_var_2d(array, MOM_dom, sideflag, complete, position, halo, inner
   if (present(sideflag)) then ; if (sideflag > 0) dirflag = sideflag ; endif
   block_til_complete = .true. ; if (present(complete)) block_til_complete = complete
   pos = CENTER ; if (present(position)) pos = position
+  on_device = .false. ; if (present(omp_offload)) on_device = omp_offload
 
   if (present(inner_halo)) then ; if (inner_halo >= 0) then
     ! Store the original values.
     allocate(tmp(size(array,1), size(array,2)))
-    tmp(:,:) = array(:,:)
+    if (on_device) call device_alloc_2d(tmp)
+    !$omp target teams loop collapse(2) if(on_device)
+    do j=1,size(array,2) ; do i=1,size(array,1) ; tmp(i,j) = array(i,j) ; enddo ; enddo
     block_til_complete = .true.
   endif ; endif
 
   if (present(halo) .and. MOM_dom%thin_halo_updates) then
     call mpp_update_domains(array, MOM_dom%mpp_domain, flags=dirflag, &
                         complete=block_til_complete, position=position, &
-                        whalo=halo, ehalo=halo, shalo=halo, nhalo=halo)
+                        whalo=halo, ehalo=halo, shalo=halo, nhalo=halo, omp_offload=omp_offload)
   else
     call mpp_update_domains(array, MOM_dom%mpp_domain, flags=dirflag, &
-                        complete=block_til_complete, position=position)
+                        complete=block_til_complete, position=position, omp_offload=omp_offload)
   endif
 
   if (present(inner_halo)) then ; if (inner_halo >= 0) then
@@ -323,17 +335,37 @@ subroutine pass_var_2d(array, MOM_dom, sideflag, complete, position, halo, inner
     endif
 
     ! Copy back the stored inner halo points
+    !$omp target teams loop collapse(2) if(on_device)
     do j=jsfs,jefn ; do i=isfw,iefw ; array(i,j) = tmp(i,j) ; enddo ; enddo
+    !$omp target teams loop collapse(2) if(on_device)
     do j=jsfs,jefn ; do i=isfe,iefe ; array(i,j) = tmp(i,j) ; enddo ; enddo
+    !$omp target teams loop collapse(2) if(on_device)
     do j=jsfs,jefs ; do i=isfw,iefe ; array(i,j) = tmp(i,j) ; enddo ; enddo
+    !$omp target teams loop collapse(2) if(on_device)
     do j=jsfn,jefn ; do i=isfw,iefe ; array(i,j) = tmp(i,j) ; enddo ; enddo
 
+    if (on_device) call device_free_2d(tmp)
     deallocate(tmp)
   endif ; endif
 
   if (present(clock)) then ; if (clock>0) call cpu_clock_end(clock) ; endif
 
 end subroutine pass_var_2d
+
+!> Creates the GPU copy of a 2-d temporary array. This is a separate routine with a plain dummy argument
+!! because nvfortran also maps the descriptors of other arrays when the directive is inline.
+subroutine device_alloc_2d(tmp)
+  real, dimension(:,:), intent(inout) :: tmp !< The array whose GPU copy is created [A]
+
+  !$omp target enter data map(alloc: tmp)
+end subroutine device_alloc_2d
+
+!> Deletes the GPU copy of a 2-d temporary array that was created with device_alloc_2d.
+subroutine device_free_2d(tmp)
+  real, dimension(:,:), intent(inout) :: tmp !< The array whose GPU copy is deleted [A]
+
+  !$omp target exit data map(delete: tmp)
+end subroutine device_free_2d
 
 !> pass_var_start_2d starts a halo update for a two-dimensional array.
 function pass_var_start_2d(array, MOM_dom, sideflag, position, complete, halo, &

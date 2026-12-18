@@ -173,7 +173,7 @@ contains
 
 !> pass_var_3d does a halo update for a three-dimensional array.
 subroutine pass_var_3d(array, MOM_dom, sideflag, complete, position, halo, &
-                       clock)
+                       clock, omp_offload)
   real, dimension(:,:,:), intent(inout) :: array    !< The array which is having its halos points
                                                     !! exchanged.
   type(MOM_domain_type),  intent(inout) :: MOM_dom  !< The MOM_domain_type containing the mpp_domain
@@ -194,9 +194,14 @@ subroutine pass_var_3d(array, MOM_dom, sideflag, complete, position, halo, &
                                                     !! halo by default.
   integer,      optional, intent(in)    :: clock    !< The handle for a cpu time clock that should be
                                                     !! started then stopped to time this routine.
+  logical,      optional, intent(in)    :: omp_offload !< If true, array is on the GPU. This is not
+                                                    !! supported with the FMS1 infrastructure.
 
   integer :: dirflag
   logical :: block_til_complete
+
+  if (present(omp_offload)) then ; if (omp_offload) call MOM_error(FATAL, &
+      "MOM_domain_infra pass_var_3d: omp_offload=.true. is not supported with the FMS1 infrastructure.") ; endif
 
   if (present(clock)) then ; if (clock>0) call cpu_clock_begin(clock) ; endif
 
@@ -219,7 +224,7 @@ subroutine pass_var_3d(array, MOM_dom, sideflag, complete, position, halo, &
 end subroutine pass_var_3d
 
 !> pass_var_2d does a halo update for a two-dimensional array.
-subroutine pass_var_2d(array, MOM_dom, sideflag, complete, position, halo, inner_halo, clock)
+subroutine pass_var_2d(array, MOM_dom, sideflag, complete, position, halo, inner_halo, clock, omp_offload)
   real, dimension(:,:),  intent(inout) :: array    !< The array which is having its halos points
                                                    !! exchanged.
   type(MOM_domain_type), intent(inout) :: MOM_dom  !< The MOM_domain_type containing the mpp_domain
@@ -243,6 +248,8 @@ subroutine pass_var_2d(array, MOM_dom, sideflag, complete, position, halo, inner
                                                    !! also enforces that complete=.true.
   integer,     optional, intent(in)    :: clock    !< The handle for a cpu time clock that should be
                                                    !! started then stopped to time this routine.
+  logical,     optional, intent(in)    :: omp_offload !< If true, array is on the GPU. This is not
+                                                   !! supported with the FMS1 infrastructure.
 
   ! Local variables
   real, allocatable, dimension(:,:) :: tmp
@@ -251,6 +258,9 @@ subroutine pass_var_2d(array, MOM_dom, sideflag, complete, position, halo, inner
   integer :: i, j, isfw, iefw, isfe, iefe, jsfs, jefs, jsfn, jefn
   integer :: dirflag
   logical :: block_til_complete
+
+  if (present(omp_offload)) then ; if (omp_offload) call MOM_error(FATAL, &
+      "MOM_domain_infra pass_var_2d: omp_offload=.true. is not supported with the FMS1 infrastructure.") ; endif
 
   if (present(clock)) then ; if (clock>0) call cpu_clock_begin(clock) ; endif
 
