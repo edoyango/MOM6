@@ -1327,6 +1327,9 @@ end subroutine MEKE_lengthScales
 !! column eddy energy, respectively.  See \ref section_MEKE_equations.
 pure subroutine MEKE_lengthScales_0d(CS, US, area, beta, depth_tot, Rd_dx, SN, EKE, &
                                 bottomFac2, barotrFac2, LmixScale, Lrhines, Leady)
+  ! ifx vectorizes the DO CONCURRENT loop in MEKE_lengthScales with one shared copy of the
+  ! loop-local scalars beta and SN for all vector lanes; passing the scalars by value avoids it.
+  !DIR$ ATTRIBUTES VALUE :: area, beta, depth_tot, Rd_dx, SN, EKE
   type(MEKE_CS), intent(in)    :: CS         !< MEKE control structure.
   type(unit_scale_type), intent(in) :: US    !< A dimensional unit scaling type
   real,          intent(in)    :: area       !< Grid cell area [L2 ~> m2]

@@ -21,6 +21,9 @@ interface
   !! Implemented in submodule MOM_exp
   elemental module function exp_repro(x) result(a)
     !$omp declare target
+    ! ifx vectorizes a DO CONCURRENT loop calling this with only one temporary for x shared by
+    ! all vector lanes, giving wrong values. Passing x by value avoids that temporary.
+    !DIR$ ATTRIBUTES VALUE :: x
     real, intent(in) :: x
       !< Input value [nondim]
     real :: a
@@ -33,6 +36,9 @@ interface
   !! Implemented in submodule MOM_log
   elemental module function log_repro(x) result(a)
     !$omp declare target
+    ! ifx vectorizes a DO CONCURRENT loop calling this with only one temporary for x shared by
+    ! all vector lanes, giving wrong values. Passing x by value avoids that temporary.
+    !DIR$ ATTRIBUTES VALUE :: x
     real, intent(in) :: x
       !< Input value
     real :: a
@@ -98,6 +104,8 @@ end function invcosh
 !! rescaling of the argument by integer powers of 8.  If the argument is a NaN, a NaN is returned.
 elemental function cuberoot(x) result(root)
   !$omp declare target
+  ! Passing x by value avoids an ifx DO CONCURRENT vectorization bug; see exp_repro.
+  !DIR$ ATTRIBUTES VALUE :: x
   real, intent(in) :: x !< The argument of cuberoot in arbitrary units cubed [A3]
   real :: root !< The real cube root of x in arbitrary units [A]
 
