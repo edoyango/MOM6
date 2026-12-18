@@ -1804,9 +1804,7 @@ subroutine initialize_dyn_split_RK2(u, v, h, tv, uh, vh, eta, Time, G, GV, US, p
         call continuity(CS%u_av, CS%v_av, h, h_tmp, uh, vh, dt, G, GV, US, CS%continuity_CSp, CS%OBC, pbv)
         !$omp target update from(CS%u_av, CS%v_av, CS%h_av, uh, vh)
 
-        !$omp target update from(h_tmp)
-        call pass_var(h_tmp, G%Domain, clock=id_clock_pass_init)
-        !$omp target update to(h_tmp)
+        call pass_var(h_tmp, G%Domain, clock=id_clock_pass_init, omp_offload=.true.)
 
         do concurrent (k=1:nz, j=jsd:jed, i=isd:ied)
           CS%h_av(i,j,k) = 0.5*(h(i,j,k) + h_tmp(i,j,k))

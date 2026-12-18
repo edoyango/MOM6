@@ -1338,9 +1338,11 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
                              CS%stoch_CS, u, v)
 
       call cpu_clock_end(id_clock_thick_diff)
-      !$omp target update from(h)
-      call pass_var(h, G%Domain, clock=id_clock_pass, halo=CS%dyn_h_stencil)
-      !$omp target update to(h)
+      call pass_var(h, G%Domain, clock=id_clock_pass, halo=CS%dyn_h_stencil, omp_offload=.true.)
+      ! The debugging checksums in the dynamics read the host copy of h, including its halos.
+      if (CS%debug) then
+        !$omp target update from(h)
+      endif
       if (showCallTree) call callTree_waypoint("finished thickness_diffuse_first (step_MOM)")
     endif
 
@@ -1530,10 +1532,11 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
                              CS%MEKE, CS%VarMix, CS%CDp, CS%thickness_diffuse_CSp, &
                              CS%stoch_CS, u, v)
       call cpu_clock_end(id_clock_thick_diff)
-      !$omp target update from(h)
-      call pass_var(h, G%Domain, clock=id_clock_pass, halo=CS%dyn_h_stencil)
-      if (CS%debug) call hchksum(h,"Post-thickness_diffuse h", G%HI, haloshift=1, unscale=GV%H_to_MKS)
-      !$omp target update to(h)
+      call pass_var(h, G%Domain, clock=id_clock_pass, halo=CS%dyn_h_stencil, omp_offload=.true.)
+      if (CS%debug) then
+        !$omp target update from(h)
+        call hchksum(h,"Post-thickness_diffuse h", G%HI, haloshift=1, unscale=GV%H_to_MKS)
+      endif
       if (showCallTree) call callTree_waypoint("finished thickness_diffuse (step_MOM)")
     endif
 
@@ -1577,9 +1580,9 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
                   CS%visc%sfc_buoy_flx, CS%VarMix, G, GV, US, CS%mixedlayer_restrat_CSp)
     endif
     call cpu_clock_end(id_clock_ml_restrat)
-    call pass_var(h, G%Domain, clock=id_clock_pass, halo=CS%dyn_h_stencil)
-    !$omp target update to(h, CS%uhtr, CS%vhtr)
+    call pass_var(h, G%Domain, clock=id_clock_pass, halo=CS%dyn_h_stencil, omp_offload=.true.)
     if (CS%debug) then
+      !$omp target update from(h, CS%uhtr, CS%vhtr)
       call hchksum(h,"Post-mixedlayer_restrat h", G%HI, haloshift=1, unscale=GV%H_to_MKS)
       call uvchksum("Post-mixedlayer_restrat [uv]htr", &
                     CS%uhtr, CS%vhtr, G%HI, haloshift=0, unscale=GV%H_to_MKS*US%L_to_m**2)
