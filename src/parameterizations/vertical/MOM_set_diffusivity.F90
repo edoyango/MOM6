@@ -631,6 +631,8 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
           Kd_extra_S(i,j,K) = 0.0
         endif
       enddo
+      !$omp target update from(KT_extra, KS_extra) if (associated(dd%KT_extra) .or. associated(dd%KS_extra) .or. &
+      !$omp   associated(VBF%Kd_ddiff_T) .or. associated(VBF%Kd_ddiff_S))
       if (associated(dd%KT_extra)) then ; do K=1,nz+1 ; do jj=1,jje ; do ii=1,iie
         j = jsb+jj-1 ; i = isb+ii-1
         dd%KT_extra(i,j,K) = KT_extra(ii,jj,K)
@@ -1568,7 +1570,8 @@ end subroutine find_N2
 !! used in MOM4.1, and taken from the appendix of Danabasoglu et al. (2006), which updates
 !! what was in Large et al. (1994).  All the coefficients here should probably
 !! be made run-time variables rather than hard-coded constants.
-!! The caller must have Kd_T_dd and Kd_S_dd mapped on the device.
+!! In GPU builds Kd_T_dd and Kd_S_dd are set only on the device and their host copies are not
+!! written, so the caller must have them mapped on the device.
 !!
 !! \todo Find reference for NCAR tech note above.
 subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV, US, CS, Kd_T_dd, Kd_S_dd)
@@ -1653,37 +1656,35 @@ subroutine double_diffusion(tv, h, T_f, S_f, isb, ieb, jsb, jeb, nii, njj, G, GV
       alpha_dT_int(ii,jj,K) = -1.0*dRho_dT(ii,jj,K) * (T_f(i,j,k-1) - T_f(i,j,k))
       beta_dS_int(ii,jj,K)  = dRho_dS(ii,jj,K) * (S_f(i,j,k-1) - S_f(i,j,k))
     enddo
-    !$omp target update from(alpha_dT_int, beta_dS_int)
 
-    ! The diffusivities stay on the host for now: ifx 2025+ miscompiles calls in vectorized do concurrent loops.
-    do jj=1,jje ; do ii=1,iie
+    do concurrent (jj=1:jje, ii=1:iie)
       Kd_T_dd(ii,jj,1) = 0.0 ; Kd_S_dd(ii,jj,1) = 0.0
       Kd_T_dd(ii,jj,nz+1) = 0.0 ; Kd_S_dd(ii,jj,nz+1) = 0.0
-    enddo ; enddo
-    do K=2,nz
-      do jj=1,jje ; do ii=1,iie
-        alpha_dT = alpha_dT_int(ii,jj,K)
-        beta_dS  = beta_dS_int(ii,jj,K)
-
-        if ((alpha_dT > beta_dS) .and. (beta_dS > 0.0)) then  ! salt finger case
-          Rrho = min(alpha_dT / beta_dS, CS%Max_Rrho_salt_fingers)
-          diff_dd = 1.0 - ((RRho-1.0)/(CS%Max_Rrho_salt_fingers-1.0))
-          Kd_dd = CS%Max_salt_diff_salt_fingers * diff_dd*diff_dd*diff_dd
-          Kd_T_dd(ii,jj,K) = 0.7 * Kd_dd
-          Kd_S_dd(ii,jj,K) = Kd_dd
-        elseif ((alpha_dT < 0.) .and. (beta_dS < 0.) .and. (alpha_dT > beta_dS)) then ! diffusive convection
-          Rrho = alpha_dT / beta_dS
-          Kd_dd = CS%Kv_molecular * 0.909 * exp_repro(4.6 * exp_repro(-0.54 * (1/Rrho - 1)))
-          prandtl = 0.15*Rrho
-          if (Rrho > 0.5) prandtl = (1.85-0.85/Rrho)*Rrho
-          Kd_T_dd(ii,jj,K) = Kd_dd
-          Kd_S_dd(ii,jj,K) = prandtl * Kd_dd
-        else
-          Kd_T_dd(ii,jj,K) = 0.0 ; Kd_S_dd(ii,jj,K) = 0.0
-        endif
-      enddo ; enddo
     enddo
-    !$omp target update to(Kd_T_dd, Kd_S_dd)
+    ! OpenMP rather than do concurrent: ifx 2025+ miscompiles calls in vectorized do concurrent loops.
+    !$omp target teams distribute parallel do collapse(3) &
+    !$omp   private(alpha_dT, beta_dS, Rrho, diff_dd, Kd_dd, prandtl)
+    do K=2,nz ; do jj=1,jje ; do ii=1,iie
+      alpha_dT = alpha_dT_int(ii,jj,K)
+      beta_dS  = beta_dS_int(ii,jj,K)
+
+      if ((alpha_dT > beta_dS) .and. (beta_dS > 0.0)) then  ! salt finger case
+        Rrho = min(alpha_dT / beta_dS, CS%Max_Rrho_salt_fingers)
+        diff_dd = 1.0 - ((RRho-1.0)/(CS%Max_Rrho_salt_fingers-1.0))
+        Kd_dd = CS%Max_salt_diff_salt_fingers * diff_dd*diff_dd*diff_dd
+        Kd_T_dd(ii,jj,K) = 0.7 * Kd_dd
+        Kd_S_dd(ii,jj,K) = Kd_dd
+      elseif ((alpha_dT < 0.) .and. (beta_dS < 0.) .and. (alpha_dT > beta_dS)) then ! diffusive convection
+        Rrho = alpha_dT / beta_dS
+        Kd_dd = CS%Kv_molecular * 0.909 * exp_repro(4.6 * exp_repro(-0.54 * (1/Rrho - 1)))
+        prandtl = 0.15*Rrho
+        if (Rrho > 0.5) prandtl = (1.85-0.85/Rrho)*Rrho
+        Kd_T_dd(ii,jj,K) = Kd_dd
+        Kd_S_dd(ii,jj,K) = prandtl * Kd_dd
+      else
+        Kd_T_dd(ii,jj,K) = 0.0 ; Kd_S_dd(ii,jj,K) = 0.0
+      endif
+    enddo ; enddo ; enddo
     !$omp target exit data map(delete: dRho_dT, dRho_dS, pres, Temp_int, Salin_int, alpha_dT_int, beta_dS_int)
   endif
 
