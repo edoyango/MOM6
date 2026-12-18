@@ -289,6 +289,7 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
                         use_ebt_mode=.true.)
         call wave_speed(h, tv, G, GV, US, CS%cg1, CS%wave_speed)
       endif
+      !$omp target update from(CS%ebt_struct)
       call pass_var(CS%ebt_struct, G%Domain)
     else
       call wave_speed(h, tv, G, GV, US, CS%cg1, CS%wave_speed)
@@ -2184,6 +2185,7 @@ subroutine VarMix_init(Time, G, GV, US, param_file, diag, CS)
   if (CS%Resoln_use_ebt .or. CS%khth_use_ebt_struct .or. CS%kdgl90_use_ebt_struct &
       .or. CS%BS_EBT_power>0. .or. CS%khtr_use_ebt_struct) then
     allocate(CS%ebt_struct(isd:ied,jsd:jed,GV%ke), source=0.0)
+    !$omp target enter data map(to: CS%ebt_struct)
   endif
 
   if (CS%BS_EBT_power>0. .or. CS%BS_use_sqg_struct) then
@@ -2393,6 +2395,7 @@ subroutine VarMix_end(CS)
   type(VarMix_CS), intent(inout) :: CS
 
   !$omp target exit data map(delete: CS%cg1) if (allocated(CS%cg1))
+  !$omp target exit data map(delete: CS%ebt_struct) if (allocated(CS%ebt_struct))
   !$omp target exit data map(delete: CS%Rd_dx_h) if (allocated(CS%Rd_dx_h))
   !$omp target exit data map(delete: CS%Depth_fn_u, CS%Depth_fn_v) if (allocated(CS%Depth_fn_u))
   !$omp target exit data map(delete: CS%Res_fn_h, CS%Res_fn_q, CS%Res_fn_u, CS%Res_fn_v) &
