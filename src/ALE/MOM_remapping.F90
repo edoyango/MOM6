@@ -376,14 +376,15 @@ end subroutine remapping_core_h
 !! The cells and sub-cells are in the last array index.
 subroutine remapping_core_h_block(CS, nib, njb, iie, jje, do_ij, n0, h0, u0, n1, h1, u1, h_sub, h0_eff, &
                                   isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, &
-                                  ppoly_E, ppoly_coefs, slp, mslp, u_sub, uh_sub, PCM_cell)
+                                  ppoly_E, ppoly_coefs, slp, mslp, u_sub, uh_sub, PCM_cell, n0_ij)
   type(remapping_CS), intent(in)  :: CS  !< Remapping control structure
   integer, intent(in)  :: nib  !< The first dimension of the block arrays
   integer, intent(in)  :: njb  !< The second dimension of the block arrays
   integer, intent(in)  :: iie  !< The number of columns of this block in the first dimension
   integer, intent(in)  :: jje  !< The number of columns of this block in the second dimension
   logical, intent(in)  :: do_ij(nib,njb)  !< True for the columns to remap
-  integer, intent(in)  :: n0   !< Number of cells on source grid
+  integer, intent(in)  :: n0   !< The largest number of cells on the source grid, which every column
+                               !! has unless n0_ij is present
   real,    intent(in)  :: h0(nib,njb,n0) !< Cell widths on source grid [H]
   real,    intent(in)  :: u0(nib,njb,n0) !< Cell averages on source grid [A]
   integer, intent(in)  :: n1   !< Number of cells on target grid
@@ -405,26 +406,37 @@ subroutine remapping_core_h_block(CS, nib, njb, iie, jje, do_ij, n0, h0, u0, n1,
   real,    intent(inout) :: uh_sub(nib,njb,n0+n1+1) !< Work array for the sub-cell integrals [A H]
   logical, optional, intent(in) :: PCM_cell(nib,njb,n0) !< If present, use PCM remapping for
                                                        !! cells from the source grid where this is true.
+  integer, optional, intent(in) :: n0_ij(nib,njb) !< The number of source cells in each column, which
+                                                  !! must be enough for the reconstruction scheme
+                                                  !! (2 for PLM and 4 for PPM_H4, while PPM_IH4 does
+                                                  !! not allow it) and the same as was given to
+                                                  !! intersect_src_tgt_grids_block.  If absent, every
+                                                  !! column has n0 source cells.
   ! Local variables
   character(len=120) :: mesg ! The first unsupported setting
   integer :: iMethod   ! An integer indicating the integration method used
 
   if (.not.remapping_block_supported(CS, mesg)) call MOM_error(FATAL, &
     "MOM_remapping, remapping_core_h_block: "//trim(mesg))
+  if (present(n0_ij)) then
+    if (CS%remapping_scheme == REMAPPING_PPM_IH4) call MOM_error(FATAL, "MOM_remapping, "//&
+      "remapping_core_h_block: PPM_IH4 does not allow a different number of source cells in each column.")
+  endif
 
   call build_reconstructions_block(CS, nib, njb, iie, jje, n0, do_ij, h0, u0, ppoly_coefs, ppoly_E, &
-                                   slp, mslp, iMethod, PCM_cell)
+                                   slp, mslp, iMethod, PCM_cell, n0_ij)
 
   if (CS%om4_remap_via_sub_cells) then
     call remap_src_to_sub_grid_om4_block(nib, njb, iie, jje, do_ij, n0, h0, u0, ppoly_E, ppoly_coefs, &
                                          n1, h_sub, h0_eff, isrc_start, isrc_end, isrc_max, isub_src, &
-                                         iMethod, CS%force_bounds_in_subcell, u_sub, uh_sub)
+                                         iMethod, CS%force_bounds_in_subcell, u_sub, uh_sub, n0_ij)
   else
     call remap_src_to_sub_grid_block(nib, njb, iie, jje, do_ij, n0, h0, u0, ppoly_E, ppoly_coefs, &
                                      n1, h_sub, isrc_start, isrc_end, isrc_max, isub_src, &
-                                     iMethod, CS%force_bounds_in_subcell, u_sub, uh_sub)
+                                     iMethod, CS%force_bounds_in_subcell, u_sub, uh_sub, n0_ij)
   endif
 
+  ! The target cells only use the sub-cells that the intersection found in each column.
   call remap_sub_to_tgt_grid_om4_block(nib, njb, iie, jje, do_ij, n0, n1, h1, h_sub, u_sub, uh_sub, &
                                        itgt_start, itgt_end, CS%force_bounds_in_target, u1)
 
@@ -646,15 +658,16 @@ subroutine build_reconstructions_1d( CS, n0, h0, u0, ppoly_r_coefs, &
 end subroutine build_reconstructions_1d
 
 !> Creates the PCM, PLM, PPM_H4 or PPM_IH4 polynomial reconstructions of a block of columns, as in
-!! build_reconstructions_1d, with the cells in the last array index.
+!! build_reconstructions_1d, with the cells in the last array index.  The scheme is chosen from n0, so
+!! with n0_ij each column must have enough cells for it.
 subroutine build_reconstructions_block(CS, nib, njb, iie, jje, n0, do_ij, h0, u0, ppoly_r_coefs, &
-                                       ppoly_r_E, slp, mslp, iMethod, PCM_cell)
+                                       ppoly_r_E, slp, mslp, iMethod, PCM_cell, n0_ij)
   type(remapping_CS), intent(in) :: CS  !< Remapping control structure
   integer,            intent(in) :: nib !< The first dimension of the block arrays
   integer,            intent(in) :: njb !< The second dimension of the block arrays
   integer,            intent(in) :: iie !< The number of columns of this block in the first dimension
   integer,            intent(in) :: jje !< The number of columns of this block in the second dimension
-  integer,            intent(in) :: n0  !< Number of cells on source grid
+  integer,            intent(in) :: n0  !< The largest number of cells on the source grid
   logical, dimension(nib,njb),      intent(in)    :: do_ij  !< True for the columns to reconstruct
   real,    dimension(nib,njb,n0),   intent(in)    :: h0 !< Cell widths on source grid [H]
   real,    dimension(nib,njb,n0),   intent(in)    :: u0 !< Cell averages on source grid [A]
@@ -665,9 +678,11 @@ subroutine build_reconstructions_block(CS, nib, njb, iie, jje, n0, do_ij, h0, u0
   integer,                          intent(out)   :: iMethod !< Integration method
   logical, dimension(nib,njb,n0), optional, intent(in) :: PCM_cell !< If present, use PCM remapping for
                                                        !! cells from the source grid where this is true.
+  integer, dimension(nib,njb),    optional, intent(in) :: n0_ij !< The number of source cells in each
+                                                       !! column, if they differ
 
   ! Local variables
-  integer :: n0_ij(nib,njb) ! The number of cells in each column, for the routines that allow it to vary
+  integer :: n0_col(nib,njb) ! The number of cells in each column, for the routines that require it
   integer :: local_remapping_scheme
   integer :: ii, jj, k
   integer :: local_degree ! The degree of the reconstruction that is used
@@ -694,26 +709,31 @@ subroutine build_reconstructions_block(CS, nib, njb, iie, jje, n0, do_ij, h0, u0
       local_degree = 0
     case ( REMAPPING_PLM )
       call PLM_reconstruction_block(nib, njb, iie, jje, n0, do_ij, h0, u0, ppoly_r_E, ppoly_r_coefs, &
-                                    slp, mslp, CS%h_neglect)
+                                    slp, mslp, CS%h_neglect, n0_ij)
       iMethod = INTEGRATION_PLM
       local_degree = 1
     case ( REMAPPING_PPM_H4 )
-      !$omp target enter data map(alloc: n0_ij)
-      do concurrent (jj=1:jje, ii=1:iie) ; n0_ij(ii,jj) = n0 ; enddo
-      call edge_values_explicit_h4_block(nib, njb, iie, jje, do_ij, n0, n0_ij, n0, h0, u0, ppoly_r_E, &
+      !$omp target enter data map(alloc: n0_col)
+      if (present(n0_ij)) then
+        do concurrent (jj=1:jje, ii=1:iie) ; n0_col(ii,jj) = n0_ij(ii,jj) ; enddo
+      else
+        do concurrent (jj=1:jje, ii=1:iie) ; n0_col(ii,jj) = n0 ; enddo
+      endif
+      call edge_values_explicit_h4_block(nib, njb, iie, jje, do_ij, n0, n0_col, n0, h0, u0, ppoly_r_E, &
                                          CS%h_neglect_edge)
-      call PPM_reconstruction_block(nib, njb, iie, jje, do_ij, n0, n0_ij, n0, h0, u0, ppoly_r_E, 3, &
+      call PPM_reconstruction_block(nib, njb, iie, jje, do_ij, n0, n0_col, n0, h0, u0, ppoly_r_E, 3, &
                                     ppoly_r_coefs, CS%h_neglect, answer_date=CS%answer_date)
-      !$omp target exit data map(release: n0_ij)
+      !$omp target exit data map(release: n0_col)
       iMethod = INTEGRATION_PPM ; local_degree = 2
     case ( REMAPPING_PPM_IH4 )
-      !$omp target enter data map(alloc: n0_ij)
-      do concurrent (jj=1:jje, ii=1:iie) ; n0_ij(ii,jj) = n0 ; enddo
-      call edge_values_implicit_h4_block(nib, njb, iie, jje, do_ij, n0, n0_ij, h0, u0, ppoly_r_E, &
+      ! edge_values_implicit_h4_block needs the same number of cells in every column.
+      !$omp target enter data map(alloc: n0_col)
+      do concurrent (jj=1:jje, ii=1:iie) ; n0_col(ii,jj) = n0 ; enddo
+      call edge_values_implicit_h4_block(nib, njb, iie, jje, do_ij, n0, n0_col, h0, u0, ppoly_r_E, &
                                          CS%h_neglect_edge)
-      call PPM_reconstruction_block(nib, njb, iie, jje, do_ij, n0, n0_ij, n0, h0, u0, ppoly_r_E, 3, &
+      call PPM_reconstruction_block(nib, njb, iie, jje, do_ij, n0, n0_col, n0, h0, u0, ppoly_r_E, 3, &
                                     ppoly_r_coefs, CS%h_neglect, answer_date=CS%answer_date)
-      !$omp target exit data map(release: n0_ij)
+      !$omp target exit data map(release: n0_col)
       iMethod = INTEGRATION_PPM ; local_degree = 2
     case default
       call MOM_error( FATAL, 'MOM_remapping, build_reconstructions_block: '//&
@@ -995,13 +1015,15 @@ end subroutine intersect_src_tgt_grids
 !> Returns the intersection of the source and target grids of a block of columns, as in
 !! intersect_src_tgt_grids, with the cells and sub-cells in the last array index.
 subroutine intersect_src_tgt_grids_block(nib, njb, iie, jje, do_ij, n0, h0, n1, h1, h_sub, h0_eff, &
-                                         isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, bad)
+                                         isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, bad, &
+                                         n0_ij)
   integer, intent(in)  :: nib  !< The first dimension of the block arrays
   integer, intent(in)  :: njb  !< The second dimension of the block arrays
   integer, intent(in)  :: iie  !< The number of columns of this block in the first dimension
   integer, intent(in)  :: jje  !< The number of columns of this block in the second dimension
   logical, intent(in)  :: do_ij(nib,njb)  !< True for the columns to work on
-  integer, intent(in)  :: n0      !< Number of cells in source grid
+  integer, intent(in)  :: n0      !< The largest number of cells in the source grids, which every
+                                  !! column has unless n0_ij is present
   real,    intent(in)  :: h0(nib,njb,n0)  !< Source grid widths [H]
   integer, intent(in)  :: n1      !< Number of cells in target grid
   real,    intent(in)  :: h1(nib,njb,n1)  !< Target grid widths [H]
@@ -1014,7 +1036,13 @@ subroutine intersect_src_tgt_grids_block(nib, njb, iie, jje, do_ij, n0, h0, n1, 
   integer, intent(inout) :: itgt_end(nib,njb,n1) !< Index of last sub-cell within each target cell
   integer, intent(inout) :: isub_src(nib,njb,n0+n1+1) !< Index of source cell for each sub-cell
   logical, intent(out) :: bad  !< True if the intersection failed in any column, which should never happen
+  integer, optional, intent(in) :: n0_ij(nib,njb) !< The number of source cells in each column, from 1
+                                                  !! to n0, so that each column only uses the first
+                                                  !! n0_ij+n1+1 sub-cells and the rest have no width.
+                                                  !! If absent, every column has n0 source cells.
   ! Local variables
+  logical :: col_n0 ! True if each column has its own number of source cells
+  integer :: n0c ! The number of source cells in this column
   integer :: i_sub ! Index of sub-cell
   integer :: i0 ! Index into h0(1:n0), source column
   integer :: i1 ! Index into h1(1:n1), target column
@@ -1033,11 +1061,14 @@ subroutine intersect_src_tgt_grids_block(nib, njb, iie, jje, do_ij, n0, h0, n1, 
 
   !$omp target enter data map(alloc: bad_col)
 
+  col_n0 = present(n0_ij)
+
   ! Unlike the other block routines, each column runs its whole serial recurrence here, because keeping
   ! its dozen state variables in local scalars is faster on both the CPU and the GPU than lockstep arrays.
   do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) &
-      DO_LOCALITY(local(i_sub, i0, i1, i_start0, i_start1, i_max, dh_max, h0_supply, h1_supply)) &
+      DO_LOCALITY(local(n0c, i_sub, i0, i1, i_start0, i_start1, i_max, dh_max, h0_supply, h1_supply)) &
     & DO_LOCALITY(local(dh, dh0_eff, src_has_volume, tgt_has_volume))
+    n0c = n0 ; if (col_n0) n0c = n0_ij(ii,jj)
     ! Initialize algorithm
     h0_supply = h0(ii,jj,1)
     h1_supply = h1(ii,jj,1)
@@ -1058,7 +1089,7 @@ subroutine intersect_src_tgt_grids_block(nib, njb, iie, jje, do_ij, n0, h0, n1, 
     isub_src(ii,jj,1) = 1
 
     ! Loop over each sub-cell to calculate intersections with source and target grids
-    do i_sub = 2, n0+n1+1
+    do i_sub = 2, n0c+n1+1
 
       ! This is the width of the sub-cell, determined by which ever column has the least
       ! supply available to consume.
@@ -1099,7 +1130,7 @@ subroutine intersect_src_tgt_grids_block(nib, njb, iie, jje, do_ij, n0, h0, n1, 
         ! Record the source cell thickness found by summing the sub-cell thicknesses.
         h0_eff(ii,jj,i0) = dh0_eff
         ! Move the source index.
-        if (i0 < n0) then
+        if (i0 < n0c) then
           i0 = i0 + 1
           h0_supply = h0(ii,jj,i0)
           dh0_eff = 0.
@@ -1137,7 +1168,7 @@ subroutine intersect_src_tgt_grids_block(nib, njb, iie, jje, do_ij, n0, h0, n1, 
         dh_max = 0.
         ! Record the source cell thickness found by summing the sub-cell thicknesses.
         h0_eff(ii,jj,i0) = dh0_eff
-        if (i0 < n0) then
+        if (i0 < n0c) then
           i0 = i0 + 1
           h0_supply = h0(ii,jj,i0)
           dh0_eff = 0.
@@ -1164,6 +1195,12 @@ subroutine intersect_src_tgt_grids_block(nib, njb, iie, jje, do_ij, n0, h0, n1, 
         bad_col(ii,jj) = .true. ! This should never happen.
       endif
 
+    enddo
+    ! The sub-cells after this column's own have no width and are in its last source cell, so that
+    ! the other block routines can work on them without a mask.
+    do i_sub = n0c+n1+2, n0+n1+1
+      h_sub(ii,jj,i_sub) = 0.
+      isub_src(ii,jj,i_sub) = n0c
     enddo
   enddo
 
@@ -1342,13 +1379,13 @@ end subroutine remap_src_to_sub_grid_om4
 !! remap_src_to_sub_grid_om4, with the cells and sub-cells in the last array index.
 subroutine remap_src_to_sub_grid_om4_block(nib, njb, iie, jje, do_ij, n0, h0, u0, ppoly0_E, ppoly0_coefs, &
                                            n1, h_sub, h0_eff, isrc_start, isrc_end, isrc_max, isub_src, &
-                                           method, force_bounds_in_subcell, u_sub, uh_sub)
+                                           method, force_bounds_in_subcell, u_sub, uh_sub, n0_ij)
   integer, intent(in)  :: nib  !< The first dimension of the block arrays
   integer, intent(in)  :: njb  !< The second dimension of the block arrays
   integer, intent(in)  :: iie  !< The number of columns of this block in the first dimension
   integer, intent(in)  :: jje  !< The number of columns of this block in the second dimension
   logical, intent(in)  :: do_ij(nib,njb)  !< True for the columns to work on
-  integer, intent(in)  :: n0      !< Number of cells in source grid
+  integer, intent(in)  :: n0      !< The largest number of cells in the source grids
   real,    intent(in)  :: h0(nib,njb,n0)  !< Source grid widths [H]
   real,    intent(in)  :: u0(nib,njb,n0)  !< Source cell averages [A]
   real,    intent(in)  :: ppoly0_E(nib,njb,n0,2)     !< Edge value of polynomial [A]
@@ -1364,6 +1401,8 @@ subroutine remap_src_to_sub_grid_om4_block(nib, njb, iie, jje, do_ij, n0, h0, u0
   logical, intent(in)  :: force_bounds_in_subcell !< Force sub-cell values to be bounded
   real,    intent(inout) :: u_sub(nib,njb,n0+n1+1) !< Sub-cell cell averages [A]
   real,    intent(inout) :: uh_sub(nib,njb,n0+n1+1) !< Sub-cell cell integrals [A H]
+  integer, optional, intent(in) :: n0_ij(nib,njb) !< The number of cells in the source grid of each
+                                                  !! column, if they differ
   ! Local variables
   integer :: i_sub ! Index of sub-cell
   integer :: i0 ! Index into h0(1:n0), source column
@@ -1375,22 +1414,35 @@ subroutine remap_src_to_sub_grid_om4_block(nib, njb, iie, jje, do_ij, n0, h0, u0
   real :: duh ! The total amount of accumulated stuff (u*h) [A H]
   real :: dh0_eff(nib,njb) ! Running sum of source cell thickness [H]
   integer :: i0_last_thick_cell(nib,njb) ! The last source cell with a positive thickness
+  logical :: col_n0 ! True if each column has its own number of source cells
   integer :: iMethod ! A copy of method
+  integer :: i_last ! The last sub-cell in a column
   integer :: ii, jj
 
   iMethod = method
   !$omp target enter data map(alloc: xa, dh0_eff, i0_last_thick_cell)
 
+  col_n0 = present(n0_ij)
   do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
     i0_last_thick_cell(ii,jj) = 0
   enddo
-  do concurrent (jj=1:jje)
-    do i0 = 1, n0
-      do concurrent (ii=1:iie, do_ij(ii,jj))
-        if (h0(ii,jj,i0)>0.) i0_last_thick_cell(ii,jj) = i0
+  if (col_n0) then
+    do concurrent (jj=1:jje)
+      do i0 = 1, n0
+        do concurrent (ii=1:iie, do_ij(ii,jj) .and. (i0 <= n0_ij(ii,jj)))
+          if (h0(ii,jj,i0)>0.) i0_last_thick_cell(ii,jj) = i0
+        enddo
       enddo
     enddo
-  enddo
+  else
+    do concurrent (jj=1:jje)
+      do i0 = 1, n0
+        do concurrent (ii=1:iie, do_ij(ii,jj))
+          if (h0(ii,jj,i0)>0.) i0_last_thick_cell(ii,jj) = i0
+        enddo
+      enddo
+    enddo
+  endif
 
   ! Loop over each sub-cell to calculate average/integral values within each sub-cell.
   ! Uses: h_sub, isub_src, h0_eff
@@ -1446,9 +1498,11 @@ subroutine remap_src_to_sub_grid_om4_block(nib, njb, iie, jje, do_ij, n0, h0, u0
     enddo
   enddo
 
-  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
-    u_sub(ii,jj,n0+n1+1) = ppoly0_E(ii,jj,n0,2)                   ! This value is only needed when total
-    uh_sub(ii,jj,n0+n1+1) = ppoly0_E(ii,jj,n0,2) * h_sub(ii,jj,n0+n1+1) ! target column is wider than the source
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i0, i_last))
+    i0 = n0 ; if (col_n0) i0 = n0_ij(ii,jj)
+    i_last = i0+n1+1
+    u_sub(ii,jj,i_last) = ppoly0_E(ii,jj,i0,2)                      ! This value is only needed when total
+    uh_sub(ii,jj,i_last) = ppoly0_E(ii,jj,i0,2) * h_sub(ii,jj,i_last) ! target column is wider than the source
   enddo
 
   ! Loop over each source cell substituting the integral/average for the thickest sub-cell (within
@@ -1619,13 +1673,13 @@ end subroutine remap_src_to_sub_grid
 !! remap_src_to_sub_grid, with the cells and sub-cells in the last array index.
 subroutine remap_src_to_sub_grid_block(nib, njb, iie, jje, do_ij, n0, h0, u0, ppoly0_E, ppoly0_coefs, &
                                        n1, h_sub, isrc_start, isrc_end, isrc_max, isub_src, &
-                                       method, force_bounds_in_subcell, u_sub, uh_sub)
+                                       method, force_bounds_in_subcell, u_sub, uh_sub, n0_ij)
   integer, intent(in)  :: nib  !< The first dimension of the block arrays
   integer, intent(in)  :: njb  !< The second dimension of the block arrays
   integer, intent(in)  :: iie  !< The number of columns of this block in the first dimension
   integer, intent(in)  :: jje  !< The number of columns of this block in the second dimension
   logical, intent(in)  :: do_ij(nib,njb)  !< True for the columns to work on
-  integer, intent(in)  :: n0      !< Number of cells in source grid
+  integer, intent(in)  :: n0      !< The largest number of cells in the source grids
   real,    intent(in)  :: h0(nib,njb,n0)  !< Source grid widths [H]
   real,    intent(in)  :: u0(nib,njb,n0)  !< Source cell averages [A]
   real,    intent(in)  :: ppoly0_E(nib,njb,n0,2)     !< Edge value of polynomial [A]
@@ -1640,6 +1694,8 @@ subroutine remap_src_to_sub_grid_block(nib, njb, iie, jje, do_ij, n0, h0, u0, pp
   logical, intent(in)  :: force_bounds_in_subcell !< Force sub-cell values to be bounded
   real,    intent(inout) :: u_sub(nib,njb,n0+n1+1) !< Sub-cell cell averages [A]
   real,    intent(inout) :: uh_sub(nib,njb,n0+n1+1) !< Sub-cell cell integrals [A H]
+  integer, optional, intent(in) :: n0_ij(nib,njb) !< The number of cells in the source grid of each
+                                                  !! column, if they differ
   ! Local variables
   integer :: i_sub ! Index of sub-cell
   integer :: i0 ! Index into h0(1:n0), source column
@@ -1651,22 +1707,34 @@ subroutine remap_src_to_sub_grid_block(nib, njb, iie, jje, do_ij, n0, h0, u0, pp
   real :: duh ! The total amount of accumulated stuff (u*h) [A H]
   real :: dh0_eff(nib,njb) ! Running sum of source cell thickness [H]
   integer :: i0_last_thick_cell(nib,njb) ! The last source cell with a positive thickness
+  logical :: col_n0 ! True if each column has its own number of source cells
   integer :: iMethod ! A copy of method
   integer :: ii, jj
 
   iMethod = method
   !$omp target enter data map(alloc: xa, dh0_eff, i0_last_thick_cell)
 
+  col_n0 = present(n0_ij)
   do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
     i0_last_thick_cell(ii,jj) = 0
   enddo
-  do concurrent (jj=1:jje)
-    do i0 = 1, n0
-      do concurrent (ii=1:iie, do_ij(ii,jj))
-        if (h0(ii,jj,i0)>0.) i0_last_thick_cell(ii,jj) = i0
+  if (col_n0) then
+    do concurrent (jj=1:jje)
+      do i0 = 1, n0
+        do concurrent (ii=1:iie, do_ij(ii,jj) .and. (i0 <= n0_ij(ii,jj)))
+          if (h0(ii,jj,i0)>0.) i0_last_thick_cell(ii,jj) = i0
+        enddo
       enddo
     enddo
-  enddo
+  else
+    do concurrent (jj=1:jje)
+      do i0 = 1, n0
+        do concurrent (ii=1:iie, do_ij(ii,jj))
+          if (h0(ii,jj,i0)>0.) i0_last_thick_cell(ii,jj) = i0
+        enddo
+      enddo
+    enddo
+  endif
 
   ! Loop over each sub-cell to calculate average/integral values within each sub-cell.
   ! Uses: h_sub, isub_src, h0_eff
@@ -2931,7 +2999,7 @@ end subroutine test_recon_block
 
 !> Test that the block remapping agrees bitwise with remapping_core_h on random columns
 subroutine test_remap_block(test, scheme, n0, n1, niter, h_neglect, use_PCM_cell, same_total, &
-                            force_bounds_in_subcell, force_bounds_in_target, om4)
+                            force_bounds_in_subcell, force_bounds_in_target, om4, n0_min)
   type(testing),    intent(inout) :: test    !< Unit testing convenience functions
   character(len=*), intent(in)    :: scheme  !< Name of scheme to use
   integer,          intent(in)    :: n0      !< Number of source cells
@@ -2944,6 +3012,8 @@ subroutine test_remap_block(test, scheme, n0, n1, niter, h_neglect, use_PCM_cell
   logical,          intent(in)    :: force_bounds_in_subcell !< Force sub-cell values to be bounded
   logical,          intent(in)    :: force_bounds_in_target  !< Force target values to be bounded
   logical, optional, intent(in)   :: om4     !< If present and false, do not use the OM4 sub-cells
+  integer, optional, intent(in)   :: n0_min  !< If present, each column has a random number of source
+                                             !! cells from n0_min to n0, with random values below them
   ! Local
   integer, parameter :: nib = 5, njb = 3 ! Block array sizes; the last i column is not used
   type(remapping_CS) :: CS ! Remapping control structure
@@ -2960,11 +3030,12 @@ subroutine test_remap_block(test, scheme, n0, n1, niter, h_neglect, use_PCM_cell
   real :: ppoly_E(nib,njb,n0,2), ppoly_coefs(nib,njb,n0,3) ! Reconstructions [A]
   real :: slp(nib,njb,n0), mslp(nib,njb,n0) ! Block work arrays [A]
   logical :: do_ij(nib,njb)  ! Columns to remap
+  integer :: n0_ij(nib,njb)  ! The number of source cells in each column
   logical :: PCM(nib,njb,n0) ! Cells to reconstruct with PCM
   real :: u1_col(n1)       ! A remapped column [A]
   real :: tot0, tot1       ! Column total thicknesses [H]
   logical :: bad           ! True if the block intersection failed
-  integer :: iter, ii, jj, k
+  integer :: iter, ii, jj, k, n
   logical :: error ! Indicates a difference
   logical :: use_om4 ! If true, use the OM4 sub-cells
   character(len=120) :: label ! Generated label
@@ -2979,9 +3050,16 @@ subroutine test_remap_block(test, scheme, n0, n1, niter, h_neglect, use_PCM_cell
   do iter = 1, niter
     call random_number(h0) ; h0(:,:,:) = max(0., h0(:,:,:) - 0.1) ! About 10% vanished cells
     call random_number(h1) ; h1(:,:,:) = max(0., h1(:,:,:) - 0.1)
+    n0_ij(:,:) = n0
+    if (present(n0_min)) then
+      call random_number(rnd2)
+      do jj=1,njb ; do ii=1,nib
+        n0_ij(ii,jj) = min(n0, n0_min + int(rnd2(ii,jj) * real(n0 - n0_min + 1)))
+      enddo ; enddo
+    endif
     if (same_total) then
       do jj=1,njb ; do ii=1,nib
-        tot0 = 0. ; do k=1,n0 ; tot0 = tot0 + h0(ii,jj,k) ; enddo
+        tot0 = 0. ; do k=1,n0_ij(ii,jj) ; tot0 = tot0 + h0(ii,jj,k) ; enddo
         tot1 = 0. ; do k=1,n1 ; tot1 = tot1 + h1(ii,jj,k) ; enddo
         if (tot1 > 0.) then ; do k=1,n1 ; h1(ii,jj,k) = h1(ii,jj,k) * (tot0 / tot1) ; enddo ; endif
       enddo ; enddo
@@ -2993,13 +3071,27 @@ subroutine test_remap_block(test, scheme, n0, n1, niter, h_neglect, use_PCM_cell
     call random_number(rnd) ; PCM(:,:,:) = use_PCM_cell .and. (rnd(:,:,:) > 0.8)
     call random_number(rnd2) ; do_ij(:,:) = (rnd2(:,:) > 0.1)
 
-    call intersect_src_tgt_grids_block(nib, njb, nib-1, njb, do_ij, n0, h0, n1, h1, h_sub, h0_eff, &
-                                       isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, bad)
+    if (present(n0_min)) then
+      call intersect_src_tgt_grids_block(nib, njb, nib-1, njb, do_ij, n0, h0, n1, h1, h_sub, h0_eff, &
+                                         isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, bad, &
+                                         n0_ij=n0_ij)
+    else
+      call intersect_src_tgt_grids_block(nib, njb, nib-1, njb, do_ij, n0, h0, n1, h1, h_sub, h0_eff, &
+                                         isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, bad)
+    endif
     if (bad) error = .true.
-    if (use_PCM_cell) then
+    if (use_PCM_cell .and. present(n0_min)) then
+      call remapping_core_h_block(CS, nib, njb, nib-1, njb, do_ij, n0, h0, u0, n1, h1, u1, h_sub, h0_eff, &
+                                  isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, &
+                                  ppoly_E, ppoly_coefs, slp, mslp, u_sub, uh_sub, PCM_cell=PCM, n0_ij=n0_ij)
+    elseif (use_PCM_cell) then
       call remapping_core_h_block(CS, nib, njb, nib-1, njb, do_ij, n0, h0, u0, n1, h1, u1, h_sub, h0_eff, &
                                   isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, &
                                   ppoly_E, ppoly_coefs, slp, mslp, u_sub, uh_sub, PCM_cell=PCM)
+    elseif (present(n0_min)) then
+      call remapping_core_h_block(CS, nib, njb, nib-1, njb, do_ij, n0, h0, u0, n1, h1, u1, h_sub, h0_eff, &
+                                  isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, &
+                                  ppoly_E, ppoly_coefs, slp, mslp, u_sub, uh_sub, n0_ij=n0_ij)
     else
       call remapping_core_h_block(CS, nib, njb, nib-1, njb, do_ij, n0, h0, u0, n1, h1, u1, h_sub, h0_eff, &
                                   isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src, &
@@ -3007,18 +3099,20 @@ subroutine test_remap_block(test, scheme, n0, n1, niter, h_neglect, use_PCM_cell
     endif
 
     do jj=1,njb ; do ii=1,nib-1 ; if (do_ij(ii,jj)) then
+      n = n0_ij(ii,jj)
       if (use_PCM_cell) then
-        call remapping_core_h(CS, n0, h0(ii,jj,:), u0(ii,jj,:), n1, h1(ii,jj,:), u1_col, PCM_cell=PCM(ii,jj,:))
+        call remapping_core_h(CS, n, h0(ii,jj,1:n), u0(ii,jj,1:n), n1, h1(ii,jj,:), u1_col, &
+                              PCM_cell=PCM(ii,jj,1:n))
       else
-        call remapping_core_h(CS, n0, h0(ii,jj,:), u0(ii,jj,:), n1, h1(ii,jj,:), u1_col)
+        call remapping_core_h(CS, n, h0(ii,jj,1:n), u0(ii,jj,1:n), n1, h1(ii,jj,:), u1_col)
       endif
       if (any(u1(ii,jj,:) /= u1_col(:))) error = .true.
     endif ; enddo ; enddo
   enddo
 
-  write(label, '(a,2(i0,a),5(l1,a))') 'block '//trim(scheme)//' remapping, n0=', n0, ', n1=', n1, &
+  write(label, '(a,2(i0,a),6(l1,a))') 'block '//trim(scheme)//' remapping, n0=', n0, ', n1=', n1, &
       ', PCM_cell=', use_PCM_cell, ', same_total=', same_total, ', bounds=', force_bounds_in_subcell, &
-      '/', force_bounds_in_target, ', om4=', use_om4, ''
+      '/', force_bounds_in_target, ', om4=', use_om4, ', column n0=', present(n0_min), ''
   call test%test(error, trim(label))
 
   call end_remapping(CS)
@@ -4212,6 +4306,14 @@ logical function remapping_unit_tests(verbose, num_comp_samp)
   call test_remap_block(test, 'PPM_IH4', 9, 6, ntests, h_neglect, .false., .false., .false., .true., .false.)
   call test_remap_block(test, 'PPM_IH4', 6, 9, ntests, h_neglect, .false., .false., .true., .false., .false.)
   call test_remap_block(test, 'PPM_IH4', 5, 7, ntests, h_neglect, .true., .false., .true., .true.)
+  ! Columns with their own numbers of source cells
+  call test_remap_block(test, 'PCM', 9, 9, ntests, h_neglect, .false., .true., .false., .true., n0_min=1)
+  call test_remap_block(test, 'PLM', 9, 9, ntests, h_neglect, .false., .true., .false., .true., n0_min=2)
+  call test_remap_block(test, 'PLM', 9, 6, ntests, h_neglect, .true., .false., .false., .true., n0_min=2)
+  call test_remap_block(test, 'PLM', 9, 9, ntests, h_neglect, .false., .true., .false., .true., .false., n0_min=2)
+  call test_remap_block(test, 'PLM', 6, 9, ntests, h_neglect, .true., .false., .true., .false., .false., n0_min=2)
+  call test_remap_block(test, 'PPM_H4', 9, 9, ntests, h_neglect, .false., .true., .false., .true., n0_min=4)
+  call test_remap_block(test, 'PPM_H4', 9, 6, ntests, h_neglect, .true., .false., .true., .false., .false., n0_min=4)
   call test_interp_block(test, 9, 9, ntests, .true.)
   call test_interp_block(test, 9, 6, ntests, .false.)
   call test_interp_block(test, 6, 9, ntests, .false.)
