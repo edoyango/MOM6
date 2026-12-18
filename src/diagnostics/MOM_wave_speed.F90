@@ -15,6 +15,7 @@ use MOM_file_parser, only : get_param, log_version, param_file_type
 use MOM_grid, only : ocean_grid_type
 use MOM_interface_heights, only : thickness_to_dz
 use MOM_remapping, only : remapping_CS, initialize_remapping, remapping_core_h, interpolate_column
+use MOM_remapping, only : remapping_core_h_block, intersect_src_tgt_grids_block
 use MOM_unit_scaling, only : unit_scale_type
 use MOM_variables, only : thermo_var_ptrs
 use MOM_verticalGrid, only : verticalGrid_type
@@ -141,6 +142,36 @@ subroutine wave_speed(h, tv, G, GV, US, cg1, CS, halo_size, use_ebt_mode, mono_N
                      merge(G%jed-G%jsd+1, CS%njblock, CS%njblock==0)) :: &
     nkc           ! The number of layers in each column after merging, or 0 if no wave speed
                   ! was calculated there.
+  real, dimension(merge(G%ied-G%isd+1, CS%niblock, CS%niblock==0), &
+                  merge(G%jed-G%jsd+1, CS%njblock, CS%njblock==0), SZK_(GV)) :: &
+    h1_b, &       ! The layer thicknesses of the columns of the block, onto which the mode structure
+                  ! is remapped [H ~> m or kg m-2]
+    u1_b, &       ! The mode structure remapped onto the layers of the block [nondim]
+    h0_eff_b, &   ! The effective thicknesses of the merged layers [H ~> m or kg m-2]
+    slp_b, &      ! Work array for the PLM slopes of the mode structure [nondim]
+    mslp_b        ! Work array for the monotonized PLM slopes of the mode structure [nondim]
+  real, dimension(merge(G%ied-G%isd+1, CS%niblock, CS%niblock==0), &
+                  merge(G%jed-G%jsd+1, CS%njblock, CS%njblock==0), SZK_(GV), 2) :: &
+    ppoly_E_b     ! The edge values of the reconstructions of the mode structure [nondim]
+  real, dimension(merge(G%ied-G%isd+1, CS%niblock, CS%niblock==0), &
+                  merge(G%jed-G%jsd+1, CS%njblock, CS%njblock==0), SZK_(GV), 3) :: &
+    ppoly_coefs_b ! The coefficients of the reconstructions of the mode structure [nondim]
+  real, dimension(merge(G%ied-G%isd+1, CS%niblock, CS%niblock==0), &
+                  merge(G%jed-G%jsd+1, CS%njblock, CS%njblock==0), 2*SZK_(GV)+1) :: &
+    h_sub_b, &    ! The sub-cell thicknesses of the remapping [H ~> m or kg m-2]
+    u_sub_b, &    ! The sub-cell averages of the mode structure [nondim]
+    uh_sub_b      ! The sub-cell integrals of the mode structure [H ~> m or kg m-2]
+  integer, dimension(merge(G%ied-G%isd+1, CS%niblock, CS%niblock==0), &
+                     merge(G%jed-G%jsd+1, CS%njblock, CS%njblock==0), SZK_(GV)) :: &
+    isrc_start_b, isrc_end_b, isrc_max_b, & ! First, last and thickest sub-cells of each merged layer
+    itgt_start_b, itgt_end_b                ! First and last sub-cells of each layer
+  integer, dimension(merge(G%ied-G%isd+1, CS%niblock, CS%niblock==0), &
+                     merge(G%jed-G%jsd+1, CS%njblock, CS%njblock==0), 2*SZK_(GV)+1) :: &
+    isub_src_b    ! The merged layer of each sub-cell
+  logical, dimension(merge(G%ied-G%isd+1, CS%niblock, CS%niblock==0), &
+                     merge(G%jed-G%jsd+1, CS%njblock, CS%njblock==0)) :: &
+    do_ij         ! True for the columns of the block whose mode structure is remapped
+  logical :: bad  ! True if the intersection of the merged and model layers failed
   integer :: EOSdom(3,2)  ! The i-, j- and k-index bounds for the batched equation of state call
   real :: I_Htot  ! The inverse of the total filtered thicknesses [H-1 ~> m-1 or m2 kg-1]
   real :: det, ddet ! Determinant of the eigen system and its derivative with lam.  Because the
@@ -184,6 +215,8 @@ subroutine wave_speed(h, tv, G, GV, US, cg1, CS, halo_size, use_ebt_mode, mono_N
     kf            ! The number of active layers after filtering.
   integer :: max_kf     ! The largest number of filtered layers in any column of the current
                         ! block, used to limit the vertical extent of the equation of state call.
+  integer :: max_nkc    ! The largest number of merged layers in any column of the current block,
+                        ! used to limit the vertical extent of the remapping.
   integer, parameter :: max_itt = 10
   logical :: use_EOS    ! If true, density or specific volume is calculated from T & S using an equation of state.
   logical :: nonBous    ! If true, do not make the Boussinesq approximation.
@@ -228,6 +261,9 @@ subroutine wave_speed(h, tv, G, GV, US, cg1, CS, halo_size, use_ebt_mode, mono_N
   !$omp target enter data map(alloc: dSpV_dT, dSpV_dS, H_top, H_bot, gprime, Igl, Igu)
   !$omp target enter data map(alloc: Hc, Tc, Sc, Rc, mode_struct)
   !$omp target enter data map(alloc: htot, kf, nkc)
+  !$omp target enter data map(alloc: h1_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, &
+  !$omp                              h_sub_b, u_sub_b, uh_sub_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+  !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_ij) if (present(modal_structure))
 
   l_use_ebt_mode = CS%use_ebt_mode
   if (present(use_ebt_mode)) l_use_ebt_mode = use_ebt_mode
@@ -798,7 +834,7 @@ subroutine wave_speed(h, tv, G, GV, US, cg1, CS, halo_size, use_ebt_mode, mono_N
             endif
 
             !   Record that this column has a mode structure that still needs to be remapped
-            ! onto the model grid.  That remapping is done on the host, after this loop.
+            ! onto the model grid.  That remapping is done after this loop.
             nkc(ii,jj) = kc
           else
             cg1(i,j) = 0.0
@@ -815,21 +851,40 @@ subroutine wave_speed(h, tv, G, GV, US, cg1, CS, halo_size, use_ebt_mode, mono_N
       endif
     enddo ; enddo ! column loop
 
-    !   Remapping done on the host to avoid accessing polymorphic Recon1d type on device
     if (present(modal_structure)) then
-      !$omp target update from(nkc, Hc, mode_struct)
-      do jj=1,jje ; do ii=1,iie ; if (nkc(ii,jj) >= 2) then
-        i = isb + ii - 1
-        j = jsb + jj - 1
+      max_nkc = 0
+      do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(reduce(max:max_nkc))
+        do_ij(ii,jj) = (nkc(ii,jj) >= 2)
+        max_nkc = max(max_nkc, nkc(ii,jj))
+      enddo
+      if (max_nkc >= 2) then
+        do concurrent (k=1:nz, jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+          i = isb + ii - 1 ; j = jsb + jj - 1
+          h1_b(ii,jj,k) = h(i,j,k)
+        enddo
+        !   Each column is remapped from its own nkc merged layers.  The merged-layer arrays are passed
+        ! by sequence association with max_nkc layers, which limits the vertical extent of the work.
+        call intersect_src_tgt_grids_block(nii, njj, iie, jje, do_ij, max_nkc, Hc, nz, h1_b, h_sub_b, h0_eff_b, &
+                                           isrc_start_b, isrc_end_b, isrc_max_b, itgt_start_b, itgt_end_b, &
+                                           isub_src_b, bad, n0_ij=nkc)
+        if (bad) call MOM_error(FATAL, "MOM_wave_speed, wave_speed: intersect_src_tgt_grids_block: "//&
+                                       "THIS SHOULD NEVER HAPPEN!")
         if (CS%remap_answer_date < 20190101) then
-          call remapping_core_h(CS%remap_2018_CS, nkc(ii,jj), Hc(ii,jj,:), mode_struct(ii,jj,:), &
-                                nz, h(i,j,:), modal_structure(i,j,:))
+          call remapping_core_h_block(CS%remap_2018_CS, nii, njj, iie, jje, do_ij, max_nkc, Hc, mode_struct, &
+                                      nz, h1_b, u1_b, h_sub_b, h0_eff_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+                                      itgt_start_b, itgt_end_b, isub_src_b, ppoly_E_b, ppoly_coefs_b, &
+                                      slp_b, mslp_b, u_sub_b, uh_sub_b, n0_ij=nkc)
         else
-          call remapping_core_h(CS%remap_CS, nkc(ii,jj), Hc(ii,jj,:), mode_struct(ii,jj,:), &
-                                nz, h(i,j,:), modal_structure(i,j,:))
+          call remapping_core_h_block(CS%remap_CS, nii, njj, iie, jje, do_ij, max_nkc, Hc, mode_struct, &
+                                      nz, h1_b, u1_b, h_sub_b, h0_eff_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+                                      itgt_start_b, itgt_end_b, isub_src_b, ppoly_E_b, ppoly_coefs_b, &
+                                      slp_b, mslp_b, u_sub_b, uh_sub_b, n0_ij=nkc)
         endif
-      endif ; enddo ; enddo
-      !$omp target update to(modal_structure)
+        do concurrent (k=1:nz, jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+          i = isb + ii - 1 ; j = jsb + jj - 1
+          modal_structure(i,j,k) = u1_b(ii,jj,k)
+        enddo
+      endif
     endif
 
   enddo ; enddo ! end of the i- and j-block loops
@@ -838,6 +893,9 @@ subroutine wave_speed(h, tv, G, GV, US, cg1, CS, halo_size, use_ebt_mode, mono_N
   !$omp target exit data map(delete: dSpV_dT, dSpV_dS, H_top, H_bot, gprime, Igl, Igu)
   !$omp target exit data map(delete: Hc, Tc, Sc, Rc, mode_struct)
   !$omp target exit data map(delete: htot, kf, nkc)
+  !$omp target exit data map(delete: h1_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, &
+  !$omp                              h_sub_b, u_sub_b, uh_sub_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+  !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_ij) if (present(modal_structure))
 
 end subroutine wave_speed
 
