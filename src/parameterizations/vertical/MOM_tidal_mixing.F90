@@ -527,6 +527,8 @@ logical function tidal_mixing_init(Time, G, GV, US, param_file, int_tide_CSp, di
       CS%TKE_itidal(i,j) = 0.5 * CS%kappa_h2_factor * GV%H_to_RZ * &
            CS%kappa_itides * CS%h2(i,j) * utide*utide
     enddo ; enddo
+    ! Map these members now: this CS is embedded in set_diffusivity_CS, which is mapped later.
+    !$omp target enter data map(to: CS%h2, CS%tideamp, CS%TKE_itidal, CS%Nb)
 
   endif
 
@@ -1793,6 +1795,7 @@ subroutine tidal_mixing_end(CS)
                                              !! will be deallocated in this routine.
 
   ! TODO: deallocate all the dynamically allocated members here ...
+  !$omp target exit data map(delete: CS%Nb, CS%TKE_itidal, CS%tideamp, CS%h2)
   if (allocated(CS%tidal_qe_2d))    deallocate(CS%tidal_qe_2d)
   if (allocated(CS%tidal_qe_3d_in)) deallocate(CS%tidal_qe_3d_in)
   if (allocated(CS%h_src))          deallocate(CS%h_src)
