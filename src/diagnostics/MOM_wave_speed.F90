@@ -1920,8 +1920,9 @@ subroutine wave_speed_init(CS, GV, param_file, use_ebt_mode, mono_N2_column_frac
   integer, parameter :: default_njblock = 0 ! Default j block size for the wave speed calculations
 #else
   ! These are a starting point for tuning, chosen so that the columns of a block share the
-  ! cache lines that the vertical sweep of each column touches.
-  integer, parameter :: default_niblock = 0 ! Default i block size for the wave speed calculations
+  ! cache lines that the vertical sweep of each column touches, and so that the block arrays
+  ! of the remapping of the mode structure stay in cache.
+  integer, parameter :: default_niblock = 8 ! Default i block size for the wave speed calculations
   integer, parameter :: default_njblock = 1 ! Default j block size for the wave speed calculations
 #endif
 
@@ -1940,10 +1941,10 @@ subroutine wave_speed_init(CS, GV, param_file, use_ebt_mode, mono_N2_column_frac
                  default=default_njblock, layoutParam=.true.)
   if (CS%niblock < 0) &
     call MOM_error(FATAL, "WAVE_SPEED_NIBLOCK must be nonnegative; "//&
-                          "use 0 to select the default block size.")
+                          "use 0 for the full computational extent.")
   if (CS%njblock < 0) &
     call MOM_error(FATAL, "WAVE_SPEED_NJBLOCK must be nonnegative; "//&
-                          "use 0 to select the default block size.")
+                          "use 0 for the full computational extent.")
 
   call wave_speed_set_param(CS, use_ebt_mode=use_ebt_mode, mono_N2_column_fraction=mono_N2_column_fraction, &
                             mono_N2_depth=mono_N2_depth, better_speed_est=better_speed_est, &
