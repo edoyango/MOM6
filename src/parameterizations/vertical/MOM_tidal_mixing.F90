@@ -110,6 +110,9 @@ type, public :: tidal_mixing_cs ; private
                               !! dissipation scheme to specify the vertical profile of the energy
                               !! input to drive diapycnal mixing, along the lines of St. Laurent
                               !! et al. (2002) and Simmons et al. (2004).
+  logical :: Polzin_itidal_only = .false. !< If true, the only tidal mixing is from the internal tide
+                              !! dissipation with the Polzin (2009) profile and the expressions
+                              !! from 2019 on, so add_int_tide_diffusivity_Polzin can be used.
 
   real :: Nu_Polzin           !< The non-dimensional constant used in Polzin form of
                               !! the vertical scale of decay of tidal dissipation [nondim]
@@ -614,6 +617,11 @@ logical function tidal_mixing_init(Time, G, GV, US, param_file, int_tide_CSp, di
 
   endif ! CVMix on
 
+  CS%Polzin_itidal_only = CS%Int_tide_dissipation .and. .not.(CS%use_CVMix_tidal .or. &
+                          CS%Lee_wave_dissipation .or. CS%Lowmode_itidal_dissipation)
+  if (CS%Polzin_itidal_only) CS%Polzin_itidal_only = (CS%int_tide_profile == POLZIN_09) .and. &
+                                                      (CS%tidal_answer_date >= 20190101)
+
   ! Register Diagnostics fields
 
   if (CS%Int_tide_dissipation .or. CS%Lee_wave_dissipation .or. &
@@ -753,6 +761,9 @@ subroutine calculate_tidal_mixing(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rho_
       !$omp target update to(Kv) if (associated(Kv))
       !$omp target update to(Kd_lay) if (present(Kd_lay))
       !$omp target update to(Kd_int) if (present(Kd_int))
+    elseif (CS%Polzin_itidal_only .and. present(Kd_lay) .and. present(Kd_int)) then
+      call add_int_tide_diffusivity_Polzin(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rho_bot, N2_lay, &
+                                           TKE_to_Kd, max_TKE, G, GV, CS, Kd_max, Kd_lay, Kd_int, VBF)
     else
       !$omp target update from(dz, N2_bot, Rho_bot, N2_lay, TKE_to_Kd, max_TKE)
       !$omp target update from(Kd_lay) if (present(Kd_lay))
@@ -1524,6 +1535,207 @@ subroutine add_int_tide_diffusivity(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rh
 
 end subroutine add_int_tide_diffusivity
 
+!> This subroutine adds the effect of the internal-tide-driven mixing with the Polzin (2009) vertical
+!! profile to the layer and interface diffusivities, on the device.  It does the same calculation as
+!! add_int_tide_diffusivity when the only tidal mixing is from INT_TIDE_DISSIPATION with
+!! INT_TIDE_PROFILE = POLZIN_09 and TIDAL_MIXING_ANSWER_DATE is 20190101 or later.
+subroutine add_int_tide_diffusivity_Polzin(dz, isb, ieb, jsb, jeb, nii, njj, N2_bot, Rho_bot, N2_lay, &
+                                           TKE_to_Kd, max_TKE, G, GV, CS, Kd_max, Kd_lay, Kd_int, VBF)
+  type(ocean_grid_type),             intent(in)    :: G      !< The ocean's grid structure
+  type(verticalGrid_type),           intent(in)    :: GV     !< The ocean's vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), intent(in) :: dz !< The vertical distance across layers [Z ~> m]
+  integer,                           intent(in)    :: isb !< Starting i-index to work on
+  integer,                           intent(in)    :: ieb !< Ending i-index to work on
+  integer,                           intent(in)    :: jsb !< Starting j-index to work on
+  integer,                           intent(in)    :: jeb !< Ending j-index to work on
+  integer,                           intent(in)    :: nii !< Size of the i-block [nondim].
+  integer,                           intent(in)    :: njj !< Size of the j-block [nondim].
+  real, dimension(nii,njj),          intent(in)    :: N2_bot !< The near-bottom squared buoyancy
+                                                             !! frequency [T-2 ~> s-2].
+  real, dimension(nii,njj),          intent(in)    :: Rho_bot !< The near-bottom in situ density [R ~> kg m-3]
+  real, dimension(nii,njj,SZK_(GV)), intent(in)    :: N2_lay !< The squared buoyancy frequency of the
+                                                             !! layers [T-2 ~> s-2].
+  real, dimension(nii,njj,SZK_(GV)), intent(in)    :: TKE_to_Kd !< The conversion rate between the TKE
+                                                             !! dissipated within a layer and the
+                                                             !! diapycnal diffusivity within that layer,
+                                                             !! usually (~Rho_0 / (G_Earth * dRho_lay))
+                                                             !! [T2 Z-1 ~> s2 m-1]
+  real, dimension(nii,njj,SZK_(GV)), intent(in)    :: max_TKE !< The energy required for a layer
+                                                             !! to entrain to its maximum realizable
+                                                             !! thickness [H Z2 T-3 ~> m3 s-3 or W m-2]
+  type(tidal_mixing_cs),             intent(inout) :: CS     !< The control structure for this module
+  real,                              intent(in)    :: Kd_max !< The maximum increment for diapycnal
+                                                             !! diffusivity due to TKE-based processes
+                                                             !! [H Z T-1 ~> m2 s-1 or kg m-1 s-1].
+                                                             !! Set this to a negative value to have no limit.
+  real, dimension(nii,njj,SZK_(GV)), intent(inout) :: Kd_lay !< The diapycnal diffusivity in layers
+                                                             !! [H Z T-1 ~> m2 s-1 or kg m-1 s-1].
+  real, dimension(nii,njj,SZK_(GV)+1), intent(inout) :: Kd_int !< The diapycnal diffusivity at interfaces
+                                                             !! [H Z T-1 ~> m2 s-1 or kg m-1 s-1].
+  type(vbf_CS), pointer                            :: VBF    !< A diagnostics structure for vertical buoyancy fluxes
+
+  ! local
+  real, dimension(nii,njj) :: &
+    dztot,            & ! Vertical distance between the top and bottom of the ocean [Z ~> m]
+    dztot_WKB,        & ! WKB scaled distance from top to bottom [Z ~> m]
+    TKE_itidal_bot,   & ! internal tide TKE at ocean bottom [H Z2 T-3 ~> m3 s-3 or W m-2]
+    Inv_int,          & ! inverse of TKE decay for int tide over the depth of the ocean [nondim]
+    z0_Polzin_scaled, & ! TKE decay scale in Polzin formulation [Z ~> m].
+                        ! multiplied by N2_bot/N2_meanz to be coherent with the WKB scaled z
+                        ! z*=int(N2/N2_bot) * N2_bot/N2_meanz = int(N2/N2_meanz)
+                        ! z0_Polzin_scaled = z0_Polzin * N2_bot/N2_meanz
+    N2_meanz,         & ! vertically averaged squared buoyancy frequency [T-2 ~> s-2] for WKB scaling
+    TKE_itidal_rem,   & ! remaining internal tide TKE (from barotropic source) [H Z2 T-3 ~> m3 s-3 or W m-2]
+    z_from_bot_WKB      ! WKB scaled distance from bottom [Z ~> m]
+
+  real :: z0_Polzin     ! TKE decay scale in Polzin formulation [Z ~> m].
+  real :: TKE_frac_top  ! fraction of bottom TKE that should appear at top of a layer [nondim]
+  real :: TKE_itide_lay ! internal tide TKE imparted to a layer (from barotropic) [H Z2 T-3 ~> m3 s-3 or W m-2]
+  real :: frac_used     ! fraction of TKE that can be used in a layer [nondim]
+  real :: Kd_add        ! diffusivity to add in a layer [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
+  real :: z0Ps_num      ! The numerator of the unlimited z0_Polzin_scaled [Z T-3 ~> m s-3].
+  real :: z0Ps_denom    ! The denominator of the unlimited z0_Polzin_scaled [T-3 ~> s-3].
+  integer :: i, j, k, ii, jj, iie, jje, nz
+
+  iie = ieb-isb+1 ; jje = jeb-jsb+1 ; nz = GV%ke
+
+  !$omp target enter data map(alloc: dztot, dztot_WKB, TKE_itidal_bot, Inv_int, z0_Polzin_scaled, &
+  !$omp   N2_meanz, TKE_itidal_rem, z_from_bot_WKB)
+  !$omp target enter data map(to: VBF, VBF%Kd_itides)
+
+  do concurrent (jj=1:jje) DO_LOCALITY(local(j, k))
+    j = jsb+jj-1
+
+    do concurrent (ii=1:iie) ; dztot(ii,jj) = 0.0 ; Inv_int(ii,jj) = 0.0 ; enddo
+    do k=1,nz ; do concurrent (ii=1:iie) DO_LOCALITY(local(i))
+      i = isb+ii-1
+      dztot(ii,jj) = dztot(ii,jj) + dz(i,j,k)
+    enddo ; enddo
+
+    ! WKB scaling of the vertical coordinate
+    do concurrent (ii=1:iie) ; N2_meanz(ii,jj) = 0.0 ; enddo
+    do k=1,nz ; do concurrent (ii=1:iie) DO_LOCALITY(local(i))
+      i = isb+ii-1
+      N2_meanz(ii,jj) = N2_meanz(ii,jj) + N2_lay(ii,jj,k) * dz(i,j,k)
+    enddo ; enddo
+
+    do concurrent (ii=1:iie) DO_LOCALITY(local(i, z0Ps_num, z0Ps_denom, z0_Polzin))
+      i = isb+ii-1
+      N2_meanz(ii,jj) = N2_meanz(ii,jj) / (dztot(ii,jj) + GV%dz_subroundoff)
+      if (allocated(CS%dd%N2_meanz)) &
+        CS%dd%N2_meanz(i,j) = N2_meanz(ii,jj)
+
+      ! WKB scaled z*(z=H) z* at the surface using the modified Polzin WKB scaling
+      dztot_WKB(ii,jj) = dztot(ii,jj)
+
+      CS%Nb(i,j) = sqrt(N2_bot(ii,jj))
+      z0Ps_num = (CS%Polzin_decay_scale_factor * CS%Nu_Polzin * CS%Nbotref_Polzin**2) * CS%tideamp(i,j)
+      z0Ps_denom = ( CS%kappa_itides**2 * CS%h2(i,j) * CS%Nb(i,j) * N2_meanz(ii,jj) )
+      if ((CS%tideamp(i,j) > 0.0) .and. &
+          (z0Ps_num < z0Ps_denom * CS%Polzin_decay_scale_max_factor * dztot(ii,jj))) then
+        z0_Polzin_scaled(ii,jj) = z0Ps_num / z0Ps_denom
+
+        if (abs(N2_meanz(ii,jj) * z0_Polzin_scaled(ii,jj)) < &
+            CS%Nb(i,j)**2 * (CS%Polzin_decay_scale_max_factor * dztot(ii,jj))) then
+          z0_Polzin = z0_Polzin_scaled(ii,jj) * (N2_meanz(ii,jj) / CS%Nb(i,j)**2)
+        else
+          z0_Polzin = CS%Polzin_decay_scale_max_factor * dztot(ii,jj)
+        endif
+      else
+        z0_Polzin = CS%Polzin_decay_scale_max_factor * dztot(ii,jj)
+        z0_Polzin_scaled(ii,jj) = CS%Polzin_decay_scale_max_factor * dztot(ii,jj)
+      endif
+
+      if (allocated(CS%dd%Polzin_decay_scale)) &
+        CS%dd%Polzin_decay_scale(i,j) = z0_Polzin
+      if (allocated(CS%dd%Polzin_decay_scale_scaled)) &
+        CS%dd%Polzin_decay_scale_scaled(i,j) = z0_Polzin_scaled(ii,jj)
+      if (allocated(CS%dd%N2_bot)) &
+        CS%dd%N2_bot(i,j) = CS%Nb(i,j)*CS%Nb(i,j)
+
+      ! These expressions give values of Inv_int < 10^14 using a variant of Adcroft's reciprocal rule.
+      if (z0_Polzin_scaled(ii,jj) < 1.0e14 * dztot_WKB(ii,jj)) &
+        Inv_int(ii,jj) = ( z0_Polzin_scaled(ii,jj) / dztot_WKB(ii,jj) ) + 1.0
+
+      ! Use the new formulation for WKB scaling.  N2 is referenced to its vertical mean.
+      if (dz(i,j,nz) * N2_lay(ii,jj,nz) < N2_meanz(ii,jj) * (1.0e14 * dztot_WKB(ii,jj))) then
+        z_from_bot_WKB(ii,jj) = dz(i,j,nz) * N2_lay(ii,jj,nz) / N2_meanz(ii,jj)
+      else ; z_from_bot_WKB(ii,jj) = 0 ; endif
+
+      ! Dissipation of locally trapped internal tide (non-propagating high modes)
+      if (GV%Boussinesq .or. GV%semi_Boussinesq) then
+        TKE_itidal_bot(ii,jj) = min(GV%Z_to_H*CS%TKE_itidal(i,j)*CS%Nb(i,j), CS%TKE_itide_max)
+      else
+        TKE_itidal_bot(ii,jj) = min(GV%RZ_to_H*Rho_bot(ii,jj) * (CS%TKE_itidal(i,j)*CS%Nb(i,j)), &
+                                    CS%TKE_itide_max)
+      endif
+      if (allocated(CS%dd%TKE_itidal_used)) &
+        CS%dd%TKE_itidal_used(i,j) = TKE_itidal_bot(ii,jj)
+      TKE_itidal_bot(ii,jj) = (GV%RZ_to_H * CS%Mu_itides * CS%Gamma_itides) * TKE_itidal_bot(ii,jj)
+      ! Vertical energy flux at bottom
+      TKE_itidal_rem(ii,jj) = Inv_int(ii,jj) * TKE_itidal_bot(ii,jj)
+
+      if (allocated(CS%dd%Fl_itidal)) &
+        CS%dd%Fl_itidal(i,j,nz) = TKE_itidal_rem(ii,jj) !why is this here? BDM
+    enddo
+
+    ! Estimate the work that would be done by mixing in each layer.
+    do k=nz-1,2,-1
+    do concurrent (ii=1:iie) DO_LOCALITY(local(i, TKE_frac_top, TKE_itide_lay, frac_used, Kd_add))
+      i = isb+ii-1
+      if (max_TKE(ii,jj,k) <= 0.0) cycle
+      if (dz(i,j,k) * N2_lay(ii,jj,k) < (1.0e14 * dztot_WKB(ii,jj)) * N2_meanz(ii,jj)) then
+        z_from_bot_WKB(ii,jj) = z_from_bot_WKB(ii,jj) + dz(i,j,k) * N2_lay(ii,jj,k) / N2_meanz(ii,jj)
+      endif
+
+      ! Fraction of bottom flux predicted to reach top of this layer
+      TKE_frac_top = ( Inv_int(ii,jj) * z0_Polzin_scaled(ii,jj) ) / &
+                     ( z0_Polzin_scaled(ii,jj) + z_from_bot_WKB(ii,jj) )
+
+      ! Actual influx at bottom of layer minus predicted outflux at top of layer to give
+      ! predicted power expended
+      TKE_itide_lay = TKE_itidal_rem(ii,jj) - TKE_itidal_bot(ii,jj) * TKE_frac_top
+
+      ! Actual power expended may be less than predicted if stratification is weak; adjust
+      if (TKE_itide_lay > max_TKE(ii,jj,k)) then
+        frac_used = max_TKE(ii,jj,k) / TKE_itide_lay
+        TKE_itide_lay = frac_used * TKE_itide_lay
+      endif
+
+      ! Calculate vertical flux available to bottom of layer above
+      TKE_itidal_rem(ii,jj) = TKE_itidal_rem(ii,jj) - TKE_itide_lay
+
+      ! Convert power to diffusivity
+      Kd_add = TKE_to_Kd(ii,jj,k) * TKE_itide_lay
+
+      if (Kd_max >= 0.0) Kd_add = min(Kd_add, Kd_max)
+      Kd_lay(ii,jj,k) = Kd_lay(ii,jj,k) + Kd_add
+      Kd_int(ii,jj,K)   = Kd_int(ii,jj,K)   + 0.5 * Kd_add
+      Kd_int(ii,jj,K+1) = Kd_int(ii,jj,K+1) + 0.5 * Kd_add
+
+      ! diagnostics
+      if (allocated(CS%dd%Kd_itidal)) then
+        if (k>1)  CS%dd%Kd_itidal(i,j,K)   = CS%dd%Kd_itidal(i,j,K)   + 0.5*Kd_add
+        if (k<nz) CS%dd%Kd_itidal(i,j,K+1) = CS%dd%Kd_itidal(i,j,K+1) + 0.5*Kd_add
+      endif
+      if (associated(VBF%Kd_itides)) then
+        !Not to be confused w/ Kd_itidal (this is to be consistent w/ output parameter names)
+        if (k>1)  VBF%Kd_itides(i,j,K)   = VBF%Kd_itides(i,j,K)   + 0.5*Kd_add
+        if (k<nz) VBF%Kd_itides(i,j,K+1) = VBF%Kd_itides(i,j,K+1) + 0.5*Kd_add
+      endif
+      if (allocated(CS%dd%Kd_Itidal_work)) &
+        CS%dd%Kd_itidal_work(i,j,k) = GV%H_to_RZ * TKE_itide_lay
+      if (allocated(CS%dd%Fl_itidal)) CS%dd%Fl_itidal(i,j,k) = TKE_itidal_rem(ii,jj)
+    enddo ; enddo
+  enddo ! jj-loop
+
+  !$omp target exit data map(from: VBF%Kd_itides)
+  !$omp target exit data map(release: VBF)
+  !$omp target exit data map(release: dztot, dztot_WKB, TKE_itidal_bot, Inv_int, z0_Polzin_scaled, &
+  !$omp   N2_meanz, TKE_itidal_rem, z_from_bot_WKB)
+
+end subroutine add_int_tide_diffusivity_Polzin
+
 !> Sets up diagnostics arrays for tidal mixing.
 subroutine setup_tidal_diagnostics(G, GV, CS)
   type(ocean_grid_type),   intent(in) :: G  !< The ocean's grid structure
@@ -1576,6 +1788,9 @@ subroutine setup_tidal_diagnostics(G, GV, CS)
     endif
     allocate(CS%dd%tidal_qe_md(isd:ied,jsd:jed,nz), source=0.0)
   endif
+  !$omp target enter data if (CS%Polzin_itidal_only) &
+  !$omp   map(to: CS%dd%Kd_itidal, CS%dd%Kd_Itidal_work, CS%dd%Fl_itidal, CS%dd%TKE_itidal_used, &
+  !$omp     CS%dd%N2_bot, CS%dd%N2_meanz, CS%dd%Polzin_decay_scale, CS%dd%Polzin_decay_scale_scaled)
 end subroutine setup_tidal_diagnostics
 
 !> This subroutine offers up diagnostics of the tidal mixing.
@@ -1587,6 +1802,18 @@ subroutine post_tidal_diagnostics(G, GV, h ,CS)
   type(tidal_mixing_cs),    intent(inout) :: CS !< The control structure for this module
 
   if (CS%Int_tide_dissipation .or. CS%Lee_wave_dissipation .or. CS%Lowmode_itidal_dissipation) then
+    !$omp target update from(CS%dd%TKE_itidal_used) if (CS%Polzin_itidal_only .and. (CS%id_TKE_itidal > 0))
+    !$omp target update from(CS%Nb) if (CS%Polzin_itidal_only .and. (CS%id_Nb > 0))
+    !$omp target update from(CS%dd%N2_bot) if (CS%Polzin_itidal_only .and. (CS%id_N2_bot > 0))
+    !$omp target update from(CS%dd%N2_meanz) if (CS%Polzin_itidal_only .and. (CS%id_N2_meanz > 0))
+    !$omp target update from(CS%dd%Fl_itidal) if (CS%Polzin_itidal_only .and. (CS%id_Fl_itidal > 0))
+    !$omp target update from(CS%dd%Kd_itidal) if (CS%Polzin_itidal_only .and. (CS%id_Kd_itidal > 0))
+    !$omp target update from(CS%dd%Kd_Itidal_Work) &
+    !$omp   if (CS%Polzin_itidal_only .and. (CS%id_Kd_Itidal_Work > 0))
+    !$omp target update from(CS%dd%Polzin_decay_scale) &
+    !$omp   if (CS%Polzin_itidal_only .and. (CS%id_Polzin_decay_scale > 0))
+    !$omp target update from(CS%dd%Polzin_decay_scale_scaled) &
+    !$omp   if (CS%Polzin_itidal_only .and. (CS%id_Polzin_decay_scale_scaled > 0))
     if (CS%id_TKE_itidal  > 0) call post_data(CS%id_TKE_itidal,  CS%dd%TKE_itidal_used, CS%diag)
     if (CS%id_TKE_leewave > 0) call post_data(CS%id_TKE_leewave, CS%TKE_Niku,        CS%diag)
     if (CS%id_Nb          > 0) call post_data(CS%id_Nb,      CS%Nb,      CS%diag)
@@ -1617,6 +1844,9 @@ subroutine post_tidal_diagnostics(G, GV, h ,CS)
       call post_data(CS%id_Polzin_decay_scale_scaled, CS%dd%Polzin_decay_scale_scaled, CS%diag)
   endif
 
+  !$omp target exit data if (CS%Polzin_itidal_only) &
+  !$omp   map(delete: CS%dd%Kd_itidal, CS%dd%Kd_Itidal_work, CS%dd%Fl_itidal, CS%dd%TKE_itidal_used, &
+  !$omp     CS%dd%N2_bot, CS%dd%N2_meanz, CS%dd%Polzin_decay_scale, CS%dd%Polzin_decay_scale_scaled)
   if (allocated(CS%dd%Kd_itidal)) deallocate(CS%dd%Kd_itidal)
   if (allocated(CS%dd%Kd_lowmode)) deallocate(CS%dd%Kd_lowmode)
   if (allocated(CS%dd%Fl_itidal)) deallocate(CS%dd%Fl_itidal)
