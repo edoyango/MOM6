@@ -274,9 +274,9 @@ subroutine wave_speed(h, tv, G, GV, US, cg1, CS, halo_size, use_ebt_mode, mono_N
   calc_modal_structure = l_use_ebt_mode
   if (present(modal_structure)) calc_modal_structure = .true.
   if (calc_modal_structure) then
-    do k=1,nz ; do j=js,je ; do i=is,ie
+    do concurrent (k=1:nz, j=js:je, i=is:ie)
       modal_structure(i,j,k) = 0.0
-    enddo ; enddo ; enddo
+    enddo
   endif
 
   nonBous = .not.(GV%Boussinesq .or. GV%semi_Boussinesq)
