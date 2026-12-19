@@ -1726,6 +1726,10 @@ subroutine remap_src_to_sub_grid_block(nib, njb, iie, jje, do_ij, n0, h0, u0, pp
   integer :: i0_last_thick_cell(nib,njb) ! The last source cell with a positive thickness
   logical :: col_n0 ! True if each column has its own number of source cells
   integer :: iMethod ! A copy of method
+  real :: xa_c       ! The value of xa in this column [nondim]
+  real :: dh0_eff_c  ! The value of dh0_eff in this column [H]
+  integer :: is0     ! The first sub-cell of a chunk
+  integer :: ic      ! The index of a chunk of source cells
   integer :: ii, jj
 
   iMethod = method
@@ -1761,46 +1765,50 @@ subroutine remap_src_to_sub_grid_block(nib, njb, iie, jje, do_ij, n0, h0, u0, pp
     dh0_eff(ii,jj) = 0.
   enddo
   do concurrent (jj=1:jje)
-    do i_sub = 1, n0+n1
-      do concurrent (ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(dh, i0, xb))
+    do is0 = 1, n0+n1, nsub_chunk
+      do concurrent (ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i_sub, dh, i0, xb, xa_c, dh0_eff_c))
+        xa_c = xa(ii,jj) ; dh0_eff_c = dh0_eff(ii,jj)
+        do i_sub = is0, min(is0+nsub_chunk-1, n0+n1)
 
-        ! Sub-cell thickness from loop above
-        dh = h_sub(ii,jj,i_sub)
+          ! Sub-cell thickness from loop above
+          dh = h_sub(ii,jj,i_sub)
 
-        ! Source cell
-        i0 = isub_src(ii,jj,i_sub)
+          ! Source cell
+          i0 = isub_src(ii,jj,i_sub)
 
-        ! Evaluate average and integral for sub-cell i_sub.
-        ! Integral is over distance dh but expressed in terms of non-dimensional
-        ! positions with source cell from xa to xb  (0 <= xa <= xb <= 1).
-        dh0_eff(ii,jj) = dh0_eff(ii,jj) + dh ! Cumulative thickness within the source cell
-        if (h0(ii,jj,i0)>0.) then
-          xb = dh0_eff(ii,jj) / h0(ii,jj,i0) ! This expression yields xa <= xb <= 1.0
-          xb = min(1., xb) ! This is only needed when the total target column is wider than the source column
-          u_sub(ii,jj,i_sub) = average_value_cell(iMethod, u0(ii,jj,i0), ppoly0_E(ii,jj,i0,1), &
-                                   ppoly0_E(ii,jj,i0,2), ppoly0_coefs(ii,jj,i0,1), ppoly0_coefs(ii,jj,i0,2), &
-                                   xa(ii,jj), xb)
-        else ! Vanished cell
-          xb = 1.
-          u_sub(ii,jj,i_sub) = u0(ii,jj,i0)
-        endif
-        if (force_bounds_in_subcell) then
-          ! These next two lines should not be needed but when using PQM we found roundoff
-          ! can lead to overshoots. These lines sweep issues under the rug which need to be
-          ! properly .. later. -AJA
-          u_sub(ii,jj,i_sub) = max( u_sub(ii,jj,i_sub), min(ppoly0_E(ii,jj,i0,1), ppoly0_E(ii,jj,i0,2)) )
-          u_sub(ii,jj,i_sub) = min( u_sub(ii,jj,i_sub), max(ppoly0_E(ii,jj,i0,1), ppoly0_E(ii,jj,i0,2)) )
-        endif
-        uh_sub(ii,jj,i_sub) = dh * u_sub(ii,jj,i_sub)
+          ! Evaluate average and integral for sub-cell i_sub.
+          ! Integral is over distance dh but expressed in terms of non-dimensional
+          ! positions with source cell from xa to xb  (0 <= xa <= xb <= 1).
+          dh0_eff_c = dh0_eff_c + dh ! Cumulative thickness within the source cell
+          if (h0(ii,jj,i0)>0.) then
+            xb = dh0_eff_c / h0(ii,jj,i0) ! This expression yields xa <= xb <= 1.0
+            xb = min(1., xb) ! This is only needed when the total target column is wider than the source column
+            u_sub(ii,jj,i_sub) = average_value_cell(iMethod, u0(ii,jj,i0), ppoly0_E(ii,jj,i0,1), &
+                                     ppoly0_E(ii,jj,i0,2), ppoly0_coefs(ii,jj,i0,1), ppoly0_coefs(ii,jj,i0,2), &
+                                     xa_c, xb)
+          else ! Vanished cell
+            xb = 1.
+            u_sub(ii,jj,i_sub) = u0(ii,jj,i0)
+          endif
+          if (force_bounds_in_subcell) then
+            ! These next two lines should not be needed but when using PQM we found roundoff
+            ! can lead to overshoots. These lines sweep issues under the rug which need to be
+            ! properly .. later. -AJA
+            u_sub(ii,jj,i_sub) = max( u_sub(ii,jj,i_sub), min(ppoly0_E(ii,jj,i0,1), ppoly0_E(ii,jj,i0,2)) )
+            u_sub(ii,jj,i_sub) = min( u_sub(ii,jj,i_sub), max(ppoly0_E(ii,jj,i0,1), ppoly0_E(ii,jj,i0,2)) )
+          endif
+          uh_sub(ii,jj,i_sub) = dh * u_sub(ii,jj,i_sub)
 
-        if (isub_src(ii,jj,i_sub+1) /= i0) then
-          ! If the next sub-cell is in a different source cell, reset the position counters
-          dh0_eff(ii,jj) = 0.
-          xa(ii,jj) = 0.
-        else
-          xa(ii,jj) = xb ! Next integral will start at end of last
-        endif
+          if (isub_src(ii,jj,i_sub+1) /= i0) then
+            ! If the next sub-cell is in a different source cell, reset the position counters
+            dh0_eff_c = 0.
+            xa_c = 0.
+          else
+            xa_c = xb ! Next integral will start at end of last
+          endif
 
+        enddo
+        xa(ii,jj) = xa_c ; dh0_eff(ii,jj) = dh0_eff_c
       enddo
     enddo
   enddo
@@ -1841,18 +1849,21 @@ subroutine remap_src_to_sub_grid_block(nib, njb, iie, jje, do_ij, n0, h0, u0, pp
   ! Uses: i0_last_thick_cell, isrc_max, h_sub, isrc_start, isrc_end, uh_sub, u0, h0
   ! Updates: uh_sub
   ! Each source cell has its own range of sub-cells, so the source cells are independent.
-  do concurrent (i0=1:n0, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (i0 <= i0_last_thick_cell(ii,jj))) &
-      DO_LOCALITY(local(i_max, dh_max, duh, i_sub))
-    i_max = isrc_max(ii,jj,i0)
-    dh_max = h_sub(ii,jj,i_max)
-    if (dh_max > 0.) then
-      ! duh will be the sum of sub-cell integrals within the source cell except for the thickest sub-cell.
-      duh = 0.
-      do i_sub = isrc_start(ii,jj,i0), isrc_end(ii,jj,i0)
-        if (i_sub /= i_max) duh = duh + uh_sub(ii,jj,i_sub)
-      enddo
-      uh_sub(ii,jj,i_max) = u0(ii,jj,i0)*h0(ii,jj,i0) - duh
-    endif
+  do concurrent (ic=1:(n0+nsub_chunk-1)/nsub_chunk, jj=1:jje, ii=1:iie, &
+                 do_ij(ii,jj) .and. (nsub_chunk*(ic-1) < i0_last_thick_cell(ii,jj))) &
+      DO_LOCALITY(local(i0, i_max, dh_max, duh, i_sub))
+    do i0 = nsub_chunk*(ic-1)+1, min(nsub_chunk*ic, i0_last_thick_cell(ii,jj))
+      i_max = isrc_max(ii,jj,i0)
+      dh_max = h_sub(ii,jj,i_max)
+      if (dh_max > 0.) then
+        ! duh will be the sum of sub-cell integrals within the source cell except for the thickest sub-cell.
+        duh = 0.
+        do i_sub = isrc_start(ii,jj,i0), isrc_end(ii,jj,i0)
+          if (i_sub /= i_max) duh = duh + uh_sub(ii,jj,i_sub)
+        enddo
+        uh_sub(ii,jj,i_max) = u0(ii,jj,i0)*h0(ii,jj,i0) - duh
+      endif
+    enddo
   enddo
 
   !$omp target exit data map(release: xa, dh0_eff, i0_last_thick_cell)
@@ -4336,6 +4347,10 @@ logical function remapping_unit_tests(verbose, num_comp_samp)
   call test_remap_block(test, 'PPM_H4', 20, 17, ntests, h_neglect, .true., .false., .true., .false.)
   call test_remap_block(test, 'PLM', 20, 20, ntests, h_neglect, .false., .true., .false., .true., n0_min=2)
   call test_remap_block(test, 'PPM_H4', 20, 17, ntests, h_neglect, .true., .false., .true., .false., n0_min=4)
+  call test_remap_block(test, 'PLM', 20, 20, ntests, h_neglect, .false., .true., .false., .true., .false.)
+  call test_remap_block(test, 'PPM_H4', 20, 17, ntests, h_neglect, .true., .false., .true., .false., .false.)
+  call test_remap_block(test, 'PLM', 20, 20, ntests, h_neglect, .false., .true., .false., .true., .false., n0_min=2)
+  call test_remap_block(test, 'PPM_H4', 20, 17, ntests, h_neglect, .true., .false., .true., .false., .false., n0_min=4)
   call test_interp_block(test, 9, 9, ntests, .true.)
   call test_interp_block(test, 9, 6, ntests, .false.)
   call test_interp_block(test, 6, 9, ntests, .false.)
