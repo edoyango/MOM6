@@ -291,6 +291,7 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
       endif
       !$omp target update from(CS%ebt_struct)
       call pass_var(CS%ebt_struct, G%Domain)
+      !$omp target update to(CS%ebt_struct)
     else
       call wave_speed(h, tv, G, GV, US, CS%cg1, CS%wave_speed)
     endif
@@ -319,13 +320,14 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
   endif
 
   if (CS%khth_use_ebt_struct) then
-    do k=1,nz ; do j=G%jsd,G%jed ; do i=G%isd,G%ied
+    do concurrent (k=1:nz, j=G%jsd:G%jed, i=G%isd:G%ied)
       CS%khth_struct(i,j,k) = CS%ebt_struct(i,j,k)
-    enddo ; enddo ; enddo
+    enddo
   elseif (CS%khth_use_sqg_struct) then
     do k=1,nz ; do j=G%jsd,G%jed ; do i=G%isd,G%ied
       CS%khth_struct(i,j,k) = CS%sqg_struct(i,j,k)
     enddo ; enddo ; enddo
+    !$omp target update to(CS%khth_struct)
   endif
 
   if (CS%khtr_use_ebt_struct) then
@@ -600,7 +602,10 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
       call post_data(CS%id_Res_fn, CS%Res_fn_h, CS%diag)
     endif
     if (CS%id_BS_struct > 0) call post_data(CS%id_BS_struct, CS%BS_struct, CS%diag)
-    if (CS%id_khth_struct > 0) call post_data(CS%id_khth_struct, CS%khth_struct, CS%diag)
+    if (CS%id_khth_struct > 0) then
+      !$omp target update from(CS%khth_struct)
+      call post_data(CS%id_khth_struct, CS%khth_struct, CS%diag)
+    endif
     if (CS%id_khtr_struct > 0) call post_data(CS%id_khtr_struct, CS%khtr_struct, CS%diag)
     if (CS%id_kdgl90_struct > 0) call post_data(CS%id_kdgl90_struct, CS%kdgl90_struct, CS%diag)
   endif
@@ -2196,6 +2201,7 @@ subroutine VarMix_init(Time, G, GV, US, param_file, diag, CS)
 
   if (CS%khth_use_ebt_struct .or. CS%khth_use_sqg_struct) then
     allocate(CS%khth_struct(isd:ied, jsd:jed, gv%ke), source=0.0)
+    !$omp target enter data map(to: CS%khth_struct)
     CS%id_khth_struct = register_diag_field('ocean_model', 'khth_struct', diag%axesTl, Time, &
             'Vertical structure of thickness diffusivity', 'nondim')
   endif
@@ -2396,6 +2402,7 @@ subroutine VarMix_end(CS)
 
   !$omp target exit data map(delete: CS%cg1) if (allocated(CS%cg1))
   !$omp target exit data map(delete: CS%ebt_struct) if (allocated(CS%ebt_struct))
+  !$omp target exit data map(delete: CS%khth_struct) if (allocated(CS%khth_struct))
   !$omp target exit data map(delete: CS%Rd_dx_h) if (allocated(CS%Rd_dx_h))
   !$omp target exit data map(delete: CS%Depth_fn_u, CS%Depth_fn_v) if (allocated(CS%Depth_fn_u))
   !$omp target exit data map(delete: CS%Res_fn_h, CS%Res_fn_q, CS%Res_fn_u, CS%Res_fn_v) &
