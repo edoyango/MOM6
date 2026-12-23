@@ -484,9 +484,9 @@ subroutine find_col_mass(h, tv, G, GV, US, mass, p_bot, p_surf)
     do j=js,je ; do i=is,ie
       p_bot(i,j) = GV%g_Earth * mass(i,j)
     enddo ; enddo
-    if (present(p_surf) .and. associated(p_surf)) then ; do j=js,je ; do i=is,ie
+    if (present(p_surf)) then ; if (associated(p_surf)) then ; do j=js,je ; do i=is,ie
       p_bot(i,j) = p_bot(i,j) + p_surf(i,j)
-    enddo ; enddo ; endif
+    enddo ; enddo ; endif ; endif
   endif
 
 end subroutine find_col_mass
