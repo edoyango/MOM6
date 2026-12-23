@@ -1567,8 +1567,12 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   H_to_pres = GV%H_to_RZ * GV%g_Earth
   alt_H_to_pres = H_to_pres * US%L_to_Z**2 * GV%Z_to_H
 
-  Kd_heat(:,:,:) = 0.0 ; Kd_salt(:,:,:) = 0.0
-  ent_s(:,:,:) = 0.0 ; ent_t(:,:,:) = 0.0
+  !$omp target enter data map(alloc: ent_s, ent_t, Kd_heat, Kd_salt, Kd_ePBL, dz, h_orig)
+
+  do concurrent (K=1:nz+1, j=jsd:jed, i=isd:ied)
+    Kd_heat(i,j,K) = 0.0 ; Kd_salt(i,j,K) = 0.0
+    ent_s(i,j,K) = 0.0 ; ent_t(i,j,K) = 0.0
+  enddo
 
   showCallTree = callTree_showQuery()
   if (showCallTree) call callTree_enter("diabatic_ALE(), MOM_diabatic_driver.F90")
@@ -1660,6 +1664,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   if (showCallTree) call callTree_waypoint("done with set_diffusivity (diabatic)")
 
   if (CS%debug) then
+    !$omp target update from(Kd_heat)
     call MOM_state_chksum("after set_diffusivity ", u, v, h, G, GV, US, haloshift=0)
     call MOM_forcing_chksum("after set_diffusivity ", fluxes, G, US, haloshift=0)
     call MOM_thermovar_chksum("after set_diffusivity ", tv, G, US)
@@ -1669,18 +1674,20 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   ! Set diffusivities for heat and salt separately, and possibly change the meaning of Kd_heat.
   if (CS%double_diffuse) then
     ! Add contributions from double diffusion
-    !$OMP parallel do default(shared)
-    do K=1,nz+1 ; do j=js,je ; do i=is,ie
+    !$omp target enter data map(to: Kd_extra_T, Kd_extra_S)
+    do concurrent (K=1:nz+1, j=js:je, i=is:ie)
       Kd_salt(i,j,K) = Kd_heat(i,j,K) + Kd_extra_S(i,j,K)
       Kd_heat(i,j,K) = Kd_heat(i,j,K) + Kd_extra_T(i,j,K)
-    enddo ; enddo ; enddo
+    enddo
+    !$omp target exit data map(delete: Kd_extra_T, Kd_extra_S)
   else
-    !$OMP parallel do default(shared)
-    do K=1,nz+1 ; do j=js,je ; do i=is,ie
+    do concurrent (K=1:nz+1, j=js:je, i=is:ie)
       Kd_salt(i,j,K) = Kd_heat(i,j,K)
-    enddo ; enddo ; enddo
+    enddo
   endif
 
+  ! KPP and CVMix convection are not ported, so they work on host copies.
+  !$omp target update from(Kd_heat, Kd_salt) if(CS%debug .or. CS%useKPP .or. CS%use_CVMix_conv)
   if (CS%debug) then
     call hchksum(Kd_heat, "after double diffuse Kd_heat", G%HI, haloshift=0, unscale=GV%HZ_T_to_m2_s)
     call hchksum(Kd_salt, "after double diffuse Kd_salt", G%HI, haloshift=0, unscale=GV%HZ_T_to_m2_s)
@@ -1775,10 +1782,12 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     call calculate_CVMix_conv(h, tv, G, GV, US, CS%CVMix_conv, BLD, Kd_heat, visc%Kv_shear, Kd_aux=Kd_salt)
   endif
 
+  !$omp target update to(Kd_heat, Kd_salt) if(CS%useKPP .or. CS%use_CVMix_conv)
+
   ! Save fields before boundary forcing is applied for tendency diagnostics
-  do k=1,nz ; do j=js,je ; do i=is,ie
+  do concurrent (k=1:nz, j=js:je, i=is:ie)
     h_orig(i,j,k) = h(i,j,k)
-  enddo ; enddo ; enddo
+  enddo
   if (CS%boundary_forcing_tendency_diag) then
     do k=1,nz ; do j=js,je ; do i=is,ie
       temp_diag(i,j,k) = tv%T(i,j,k)
@@ -1805,10 +1814,12 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   !$omp target enter data map(to: visc%h_ML_param) if(associated(visc%h_ML_param))
   if (CS%use_energetic_PBL) then
 
-    skinbuoyflux(:,:) = 0.0
     !   cTKE, dSV_dT, dSV_dS and SkinBuoyFlux are outputs of applyBoundaryFluxesInOut, which
     ! sets them all on the device, so they only need device storage here.
     !$omp target enter data map(alloc: SkinBuoyFlux, cTKE, dSV_dT, dSV_dS)
+    do concurrent (j=jsd:jed, i=isd:ied)
+      SkinBuoyFlux(i,j) = 0.0
+    enddo
     call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
             optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, CS%evap_CFL_limit, &
             CS%minimum_forcing_depth, cTKE, dSV_dT, dSV_dS, SkinBuoyFlux=SkinBuoyFlux, MLD_h=visc%h_ML_param)
@@ -1820,6 +1831,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     !$omp target exit data map(delete: SkinBuoyFlux, cTKE, dSV_dT, dSV_dS)
 
     if (CS%debug) then
+      !$omp target update from(ent_t, ent_s)
       call hchksum(ent_t, "after applyBoundaryFluxes ent_t", G%HI, haloshift=0, unscale=GV%H_to_MKS)
       call hchksum(ent_s, "after applyBoundaryFluxes ent_s", G%HI, haloshift=0, unscale=GV%H_to_MKS)
       call hchksum(cTKE, "after applyBoundaryFluxes cTKE", G%HI, haloshift=0, &
@@ -1842,9 +1854,11 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     if (associated(visc%MLD)) visc%MLD(:,:) = BLD(:,:)
     if (CS%MLD_param_ePBL) visc%h_ML_param = visc%h_ML
     if (associated(visc%sfc_buoy_flx)) visc%sfc_buoy_flx(:,:) = SkinBuoyFlux(:,:)
+    ! set_diffusivity zeroes visc%Kv_shear on the host, so its device copy is stale here.
+    !$omp target update to(Kd_ePBL, visc%Kv_shear)
 
     ! Augment the diffusivities and viscosity due to those diagnosed in energetic_PBL.
-    do K=2,nz ; do j=js,je ; do i=is,ie
+    do concurrent (K=2:nz, j=js:je, i=is:ie) DO_LOCALITY(local(Kd_add_here))
       if (CS%ePBL_is_additive) then
         Kd_add_here = Kd_ePBL(i,j,K)
         visc%Kv_shear(i,j,K) = visc%Kv_shear(i,j,K) + CS%ePBL_Prandtl*Kd_ePBL(i,j,K)
@@ -1855,9 +1869,11 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
 
       Kd_heat(i,j,K) = Kd_heat(i,j,K) + Kd_add_here
       Kd_salt(i,j,K) = Kd_salt(i,j,K) + Kd_add_here
-    enddo ; enddo ; enddo
+    enddo
+    !$omp target update from(visc%Kv_shear)
 
     if (CS%debug) then
+      !$omp target update from(ent_t, ent_s)
       call hchksum(ent_t, "after ePBL ent_t", G%HI, haloshift=0, unscale=GV%H_to_MKS)
       call hchksum(ent_s, "after ePBL ent_s", G%HI, haloshift=0, unscale=GV%H_to_MKS)
       call hchksum(Kd_ePBL, "after ePBL Kd_ePBL", G%HI, haloshift=0, unscale=GV%HZ_T_to_m2_s)
@@ -1889,6 +1905,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   ! At this point, the diagnostic grids have not been updated since the call to the boundary layer scheme
   !  so all tendency diagnostics need to be posted on h_orig, and grids rebuilt afterwards
   if (CS%boundary_forcing_tendency_diag) then
+    !$omp target update from(h_orig)
     call diagnose_boundary_forcing_tendency(tv, h, temp_diag, saln_diag, h_orig, dt, G, GV, US, CS)
     if (CS%id_boundary_forcing_h > 0) call post_data(CS%id_boundary_forcing_h, h, CS%diag, alt_h=h_orig)
   endif
@@ -1910,6 +1927,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   if (associated(tv%T)) then
 
     if (CS%debug) then
+      !$omp target update from(ent_t, ent_s)
       call hchksum(ent_t, "before triDiagTS ent_t ", G%HI, haloshift=0, unscale=GV%H_to_MKS)
       call hchksum(ent_s, "before triDiagTS ent_s ", G%HI, haloshift=0, unscale=GV%H_to_MKS)
     endif
@@ -1917,7 +1935,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     call cpu_clock_begin(id_clock_tridiag)
 
     !$omp target update to(h)
-    !$omp target enter data map(to: tv, tv%T, tv%S, tv%SpV_avg, Kd_heat, Kd_salt, ent_s) map(alloc: ent_t, dz)
+    !$omp target enter data map(to: tv, tv%T, tv%S, tv%SpV_avg)
     !$omp target enter data map(alloc: temp_diag, saln_diag) if(CS%diabatic_diff_tendency_diag)
 
     !  Keep salinity from falling below a small but positive threshold.
@@ -1963,12 +1981,13 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
 
     !$omp target update from(dz) if(CS%mix_boundary_tracer_ALE .or. CS%Use_KdWork_diag .or. CS%Use_N2_diag)
     !$omp target update from(ent_t) if((CS%id_ea_t > 0) .or. (CS%id_eb_t > 0) .or. (CS%id_Tdif > 0))
+    !$omp target update from(ent_s) if((CS%id_ea_s > 0) .or. (CS%id_eb_s > 0) .or. (CS%id_Sdif > 0) .or. &
+    !$omp                              CS%mix_boundary_tracer_ALE)
     !$omp target update from(temp_diag, saln_diag) if(CS%diabatic_diff_tendency_diag)
     !$omp target exit data map(delete: temp_diag, saln_diag) if(CS%diabatic_diff_tendency_diag)
-    !$omp target exit data map(from: tv%T, tv%S, ent_s)
-    !$omp target exit data map(release: tv%SpV_avg, Kd_heat, Kd_salt)
+    !$omp target exit data map(from: tv%T, tv%S)
+    !$omp target exit data map(release: tv%SpV_avg)
     !$omp target exit data map(release: tv)
-    !$omp target exit data map(delete: ent_t, dz)
 
     ! In ALE-mode, layer thicknesses do not change. Therefore, we can use h below
     if (CS%diabatic_diff_tendency_diag) then
@@ -1992,6 +2011,8 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   call diag_update_remap_grids(CS%diag)
 
   ! Set diffusivities for VBF diagnostics if enabled
+  !$omp target update from(Kd_heat) if(associated(CS%VBF%Kd_temp) .or. (CS%id_Kd_heat > 0) .or. (CS%id_Kd_int > 0))
+  !$omp target update from(Kd_salt) if(associated(CS%VBF%Kd_salt) .or. (CS%id_Kd_salt > 0))
   if (CS%use_energetic_PBL .and. associated(CS%VBF%Kd_ePBL)) CS%VBF%Kd_ePBL(:,:,:) = Kd_ePBL(:,:,:)
   if (associated(CS%VBF%Kd_salt)) CS%VBF%Kd_salt(:,:,:) = Kd_salt(:,:,:)
   if (associated(CS%VBF%Kd_temp)) CS%VBF%Kd_temp(:,:,:) = Kd_heat(:,:,:)
@@ -2003,9 +2024,10 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   if (CS%id_Kd_int > 0) then
     if (CS%double_diffuse .or. CS%useKPP) then
       ! Using this as a work array might cause confusion.
-      do K=1,nz ; do j=js,je ; do i=is,ie
+      do concurrent (K=1:nz, j=js:je, i=is:ie)
         Kd_heat(i,j,k) = min(Kd_heat(i,j,k), Kd_salt(i,j,k))
-      enddo ; enddo ; enddo
+      enddo
+      !$omp target update from(Kd_heat)
     endif
     call post_data(CS%id_Kd_int, Kd_heat, CS%diag)
   endif
@@ -2130,13 +2152,10 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
         endif
       enddo ; enddo
     enddo
+    !$omp target update to(ent_s)
   endif  ! (CS%mix_boundary_tracer_ALE)
 
   ! For passive tracers, the changes in thickness due to boundary fluxes has yet to be applied
-  !   ent_s is mapped as a whole, because the two overlapping sections of it that are passed as
-  ! ea and eb could not be mapped separately.
-  !$omp target update to(h)
-  !$omp target enter data map(to: h_orig, ent_s)
   call call_tracer_column_fns(h_orig, h, ent_s(:,:,1:nz), ent_s(:,:,2:nz+1), fluxes, BLD, dt, &
                               G, GV, US, tv, CS%optics, CS%tracer_flow_CSp, CS%debug, &
                               KPP_CSp=CS%KPP_CSp, &
@@ -2144,7 +2163,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
                               evap_CFL_limit=CS%evap_CFL_limit, &
                               minimum_forcing_depth=CS%minimum_forcing_depth, h_BL=visc%h_ML, &
                               prediabatic_T=CS%prediabatic_T, prediabatic_S=CS%prediabatic_S)
-  !$omp target exit data map(delete: h_orig, ent_s)
+  !$omp target exit data map(delete: ent_s, ent_t, Kd_heat, Kd_salt, Kd_ePBL, dz, h_orig)
 
   call cpu_clock_end(id_clock_tracers)
 
