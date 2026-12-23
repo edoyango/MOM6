@@ -276,7 +276,7 @@ subroutine opacity_from_chl(optics, sw_total, sw_vis_dir, sw_vis_dif, sw_nir_dir
                             ! shortwave radiation [Q R Z T-1 ~> W m-2].
   real :: SW_vis_tot        ! The sum across the visible bands of shortwave
                             ! radiation [Q R Z T-1 ~> W m-2].
-  real :: SW_nir_tot        ! The sum across the near infrared bands of shortwave
+  real :: SW_nir_tot(SZI_(G),SZJ_(G)) ! The sum across the near infrared bands of shortwave
                             ! radiation [Q R Z T-1 ~> W m-2].
   character(len=128) :: mesg
   integer :: i, j, k, n, is, ie, js, je, nz, nbands
@@ -355,9 +355,9 @@ subroutine opacity_from_chl(optics, sw_total, sw_vis_dir, sw_vis_dif, sw_nir_dir
 
   select case (CS%opacity_scheme)
     case (MANIZZA_05)
-      !$OMP parallel do default(shared) private(SW_vis_tot,SW_nir_tot)
-      do j=js,je ; do i=is,ie
-        SW_vis_tot = 0.0 ; SW_nir_tot = 0.0
+      !$omp target enter data map(alloc: SW_nir_tot)
+      do concurrent (j=js:je, i=is:ie) DO_LOCALITY(local(SW_vis_tot))
+        SW_vis_tot = 0.0 ; SW_nir_tot(i,j) = 0.0
         if (G%mask2dT(i,j) > 0.0) then
           if (multiband_vis_input) then
             SW_vis_tot = sw_vis_dir(i,j) + sw_vis_dif(i,j)
@@ -366,9 +366,9 @@ subroutine opacity_from_chl(optics, sw_total, sw_vis_dir, sw_vis_dif, sw_nir_dir
             SW_vis_tot = 0.42 * sw_total(i,j)
           endif
           if (multiband_nir_input) then
-            SW_nir_tot = sw_nir_dir(i,j) + sw_nir_dif(i,j)
+            SW_nir_tot(i,j) = sw_nir_dir(i,j) + sw_nir_dif(i,j)
           elseif (total_sw_input) then
-            SW_nir_tot = sw_total(i,j) - SW_vis_tot
+            SW_nir_tot(i,j) = sw_total(i,j) - SW_vis_tot
           endif
         endif
 
@@ -377,11 +377,13 @@ subroutine opacity_from_chl(optics, sw_total, sw_vis_dir, sw_vis_dif, sw_nir_dir
         ! Band 2 (if used) is Manizza red.
         if (nbands > 1) &
           optics%sw_pen_band(2,i,j) = (1.0-CS%blue_frac)*sw_vis_tot
-        ! All remaining bands are NIR, for lack of something better to do.
-        do n=3,nbands
-          optics%sw_pen_band(n,i,j) = Inv_nbands_nir * sw_nir_tot
-        enddo
-      enddo ; enddo
+      enddo
+      ! All remaining bands are NIR, for lack of something better to do.
+      do concurrent (j=js:je, i=is:ie, n=3:nbands)
+        optics%sw_pen_band(n,i,j) = Inv_nbands_nir * SW_nir_tot(i,j)
+      enddo
+      !$omp target exit data map(delete: SW_nir_tot)
+      !$omp target update from(optics%sw_pen_band)
     case (MOREL_88)
       !$OMP parallel do default(shared) private(SW_pen_tot)
       do j=js,je ; do i=is,ie
@@ -398,6 +400,7 @@ subroutine opacity_from_chl(optics, sw_total, sw_vis_dir, sw_vis_dif, sw_nir_dir
           optics%sw_pen_band(n,i,j) = Inv_nbands*sw_pen_tot
         enddo
      enddo ; enddo
+      !$omp target update to(optics%sw_pen_band)
     case (OHLMANN_03)
       ! want exactly two penetrating bands. If not, throw an error.
       if ( nbands /= 2 ) then
@@ -421,6 +424,7 @@ subroutine opacity_from_chl(optics, sw_total, sw_vis_dir, sw_vis_dif, sw_nir_dir
           optics%sw_pen_band(1:2,i,j)  = lookup_ohlmann_swpen(chl_data(i,j),optics)*SW_vis_tot
         endif
       enddo ; enddo
+      !$omp target update to(optics%sw_pen_band)
     case default
       call MOM_error(FATAL, "opacity_from_chl: CS%opacity_scheme is not valid.")
   end select
@@ -480,7 +484,7 @@ subroutine opacity_from_chl(optics, sw_total, sw_vis_dir, sw_vis_dif, sw_nir_dir
         call MOM_error(FATAL, "opacity_from_chl: CS%opacity_scheme is not valid.")
     end select
   enddo
-  !$omp target update to(optics%opacity_band, optics%sw_pen_band)
+  !$omp target update to(optics%opacity_band)
 
 end subroutine opacity_from_chl
 

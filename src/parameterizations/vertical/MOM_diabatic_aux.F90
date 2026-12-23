@@ -853,6 +853,12 @@ subroutine set_pen_shortwave(optics, fluxes, G, GV, US, CS, opacity, tracer_flow
   if (.not.associated(optics)) return
 
   if (CS%var_pen_sw) then
+    !$omp target enter data map(to: fluxes)
+    !$omp target enter data map(to: fluxes%sw) if (associated(fluxes%sw))
+    !$omp target enter data map(to: fluxes%sw_vis_dir) if (associated(fluxes%sw_vis_dir))
+    !$omp target enter data map(to: fluxes%sw_vis_dif) if (associated(fluxes%sw_vis_dif))
+    !$omp target enter data map(to: fluxes%sw_nir_dir) if (associated(fluxes%sw_nir_dir))
+    !$omp target enter data map(to: fluxes%sw_nir_dif) if (associated(fluxes%sw_nir_dif))
     if (CS%chl_from_file) then
       ! Only the 2-d surface chlorophyll can be read in from a file.  The
       ! same value is assumed for all layers.
@@ -881,6 +887,12 @@ subroutine set_pen_shortwave(optics, fluxes, G, GV, US, CS, opacity, tracer_flow
       call set_opacity(optics, fluxes%sw, fluxes%sw_vis_dir, fluxes%sw_vis_dif, &
                        fluxes%sw_nir_dir, fluxes%sw_nir_dif, G, GV, US, opacity, chl_3d=chl_3d)
     endif
+    !$omp target exit data map(release: fluxes%sw_nir_dif) if (associated(fluxes%sw_nir_dif))
+    !$omp target exit data map(release: fluxes%sw_nir_dir) if (associated(fluxes%sw_nir_dir))
+    !$omp target exit data map(release: fluxes%sw_vis_dif) if (associated(fluxes%sw_vis_dif))
+    !$omp target exit data map(release: fluxes%sw_vis_dir) if (associated(fluxes%sw_vis_dir))
+    !$omp target exit data map(release: fluxes%sw) if (associated(fluxes%sw))
+    !$omp target exit data map(release: fluxes)
   else
     ! TODO: Where should the fluxes pointer be pushed to the device?
     !$omp target enter data map(to: fluxes, fluxes%sw )
