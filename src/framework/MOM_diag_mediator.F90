@@ -4053,9 +4053,10 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
     enddo
   endif
   if (update_extensive_local) then
-    if (diag_cs%num_diag_coords > 0) diag_cs%h_begin(:,:,:) = diag_cs%h(:,:,:)
+    !$omp target update to(diag_cs%h) if(.not.on_device)
+    if (diag_cs%num_diag_coords > 0) call copy_thicknesses(diag_cs%G, diag_cs%GV%ke, diag_cs%h, diag_cs%h_begin)
+    ! TODO: Set dz_begin on the device once thickness_to_dz is called there.
     if (dz_diag_needed) diag_cs%dz_begin(:,:,:) = dz_diag(:,:,:)
-    !$omp target update to(diag_cs%h_begin) if(diag_cs%num_diag_coords > 0)
     !$omp target update to(diag_cs%dz_begin) if(dz_diag_needed)
     do m=1, diag_cs%num_diag_coords
       if (diag_cs%diag_remap_cs(m)%Z_based_coord) then
@@ -4079,6 +4080,23 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
   if (diag_cs%show_call_tree) call callTree_leave("diag_update_remap_grids()")
 
 end subroutine diag_update_remap_grids
+
+!> Copy the thicknesses of a native or diagnostic grid, including its halos, on the device
+subroutine copy_thicknesses(G, nk, h_in, h_out)
+  type(ocean_grid_type), intent(in)    :: G    !< The ocean grid type
+  integer,               intent(in)    :: nk   !< The number of layers
+  real, dimension(G%isd:G%ied,G%jsd:G%jed,nk), &
+                         intent(in)    :: h_in !< The thicknesses to copy [H ~> m or kg m-2] or [Z ~> m]
+  real, dimension(G%isd:G%ied,G%jsd:G%jed,nk), &
+                         intent(inout) :: h_out !< The copied thicknesses [H ~> m or kg m-2] or [Z ~> m]
+  ! Local variables
+  integer :: i, j, k
+
+  do concurrent (k=1:nk, j=G%jsd:G%jed, i=G%isd:G%ied)
+    h_out(i,j,k) = h_in(i,j,k)
+  enddo
+
+end subroutine copy_thicknesses
 
 !> Sets up the 2d and 3d masks for native diagnostics
 subroutine diag_masks_set(G, nz, diag_cs)

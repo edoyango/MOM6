@@ -992,6 +992,9 @@ subroutine vertically_reintegrate_diag_field(remap_cs, G, h, h_target, OBC_u, OB
   use_blocks = .false.
   if (present(on_device)) use_blocks = on_device .and. diag_remap_fields_use_blocks(remap_cs)
 
+  ! TODO: Remove this once all fields are reintegrated on the device.
+  !$omp target update from(h) if(.not.use_blocks)
+
   if (use_blocks .and. associated(mask)) then
     call vertically_reintegrate_field_block(remap_cs, G, isdf, jsdf, h, h_target, OBC_u, OBC_v, &
                                             staggered_in_x, staggered_in_y, field, reintegrated_field, mask(:,:,1))
