@@ -480,6 +480,7 @@ subroutine opacity_from_chl(optics, sw_total, sw_vis_dir, sw_vis_dif, sw_nir_dir
         call MOM_error(FATAL, "opacity_from_chl: CS%opacity_scheme is not valid.")
     end select
   enddo
+  !$omp target update to(optics%opacity_band, optics%sw_pen_band)
 
 end subroutine opacity_from_chl
 
