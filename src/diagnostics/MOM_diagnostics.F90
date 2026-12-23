@@ -1882,16 +1882,22 @@ subroutine post_transport_diagnostics(G, GV, US, uhtr, vhtr, h, IDs, diag_pre_dy
   call diag_save_grids(diag)
   call diag_copy_storage_to_diag(diag, diag_pre_dyn)
 
-  !$omp target update from(uhtr) if (any([IDs%id_umo_2d, IDs%id_umo, IDs%id_uhtr] > 0))
-  !$omp target update from(vhtr) if (any([IDs%id_vmo_2d, IDs%id_vmo, IDs%id_vhtr] > 0))
+  !$omp target update from(uhtr) if (any([IDs%id_umo, IDs%id_uhtr] > 0))
+  !$omp target update from(vhtr) if (any([IDs%id_vmo, IDs%id_vhtr] > 0))
   !$omp target update from(h) if (IDs%id_dynamics_h_tendency > 0)
 
   if (IDs%id_umo_2d > 0) then
-    umo2d(:,:) = 0.0
-    do k=1,nz ; do j=js,je ; do I=is-1,ie
-      umo2d(I,j) = umo2d(I,j) + uhtr(I,j,k) * H_to_RZ_dt
-    enddo ; enddo ; enddo
-    call post_data(IDs%id_umo_2d, umo2d, diag)
+    !$omp target enter data map(alloc: umo2d)
+    do concurrent (j=G%jsd:G%jed, I=G%IsdB:G%IedB)
+      umo2d(I,j) = 0.0
+    enddo
+    do concurrent (j=js:je) DO_LOCALITY(local(k))
+      do k=1,nz ; do concurrent (I=is-1:ie)
+        umo2d(I,j) = umo2d(I,j) + uhtr(I,j,k) * H_to_RZ_dt
+      enddo ; enddo
+    enddo
+    call post_data(IDs%id_umo_2d, umo2d, diag, on_device=.true.)
+    !$omp target exit data map(delete: umo2d)
   endif
   if (IDs%id_umo > 0) then
     ! Convert to kg/s.
@@ -1901,11 +1907,17 @@ subroutine post_transport_diagnostics(G, GV, US, uhtr, vhtr, h, IDs, diag_pre_dy
     call post_data(IDs%id_umo, umo, diag, alt_h=diag_pre_dyn%h_state)
   endif
   if (IDs%id_vmo_2d > 0) then
-    vmo2d(:,:) = 0.0
-    do k=1,nz ; do J=js-1,je ; do i=is,ie
-      vmo2d(i,J) = vmo2d(i,J) + vhtr(i,J,k) * H_to_RZ_dt
-    enddo ; enddo ; enddo
-    call post_data(IDs%id_vmo_2d, vmo2d, diag)
+    !$omp target enter data map(alloc: vmo2d)
+    do concurrent (J=G%JsdB:G%JedB, i=G%isd:G%ied)
+      vmo2d(i,J) = 0.0
+    enddo
+    do concurrent (J=js-1:je) DO_LOCALITY(local(k))
+      do k=1,nz ; do concurrent (i=is:ie)
+        vmo2d(i,J) = vmo2d(i,J) + vhtr(i,J,k) * H_to_RZ_dt
+      enddo ; enddo
+    enddo
+    call post_data(IDs%id_vmo_2d, vmo2d, diag, on_device=.true.)
+    !$omp target exit data map(delete: vmo2d)
   endif
   if (IDs%id_vmo > 0) then
     ! Convert to kg/s.
