@@ -454,6 +454,12 @@ subroutine set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, optics, visc, dt, Kd_i
   if (CS%id_prof_slope > 0) allocate(dd%prof_slope(isd:ied,jsd:jed,nz), source=0.)
 
   ! set up arrays for tidal mixing diagnostics
+  ! TODO: Remove when these four options are ported.  They read the state on the host.
+  !$ if (CS%use_CVMix_shear .or. CS%use_CVMix_ddiff .or. CS%use_int_tides .or. CS%user_change_diff) then
+    !$omp target update from(h)
+    !$omp target update from(tv%T, tv%S) if (associated(tv%T))
+  !$ endif
+
   if (CS%use_tidal_mixing) &
     call setup_tidal_diagnostics(G, GV, CS%tidal_mixing)
 
