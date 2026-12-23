@@ -517,9 +517,9 @@ subroutine advect_tracer(h_end, uhtr, vhtr, OBC, dt, G, GV, US, CS, Reg, x_first
       !$omp   if (associated(Reg%Tr(m)%ad_y))
       !$omp target exit data map(from: Reg%Tr(m)%advection_xy) &
       !$omp   if (associated(Reg%Tr(m)%advection_xy))
-      !$omp target exit data map(from: Reg%Tr(m)%ad2d_x) &
+      !$omp target exit data map(release: Reg%Tr(m)%ad2d_x) &
       !$omp   if (associated(Reg%Tr(m)%ad2d_x))
-      !$omp target exit data map(from: Reg%Tr(m)%ad2d_y) &
+      !$omp target exit data map(release: Reg%Tr(m)%ad2d_y) &
       !$omp   if (associated(Reg%Tr(m)%ad2d_y))
     !$ enddo
   elseif (flux_type_ctrl == 1) then

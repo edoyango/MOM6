@@ -491,6 +491,8 @@ subroutine register_tracer_diagnostics(Reg, h, Time, diag, G, GV, US, use_ALE, u
     if (Tr%id_ady_2d > 0) call safe_alloc_ptr(Tr%ad2d_y,isd,ied,JsdB,JedB)
     if (Tr%id_dfx_2d > 0) call safe_alloc_ptr(Tr%df2d_x,IsdB,IedB,jsd,jed)
     if (Tr%id_dfy_2d > 0) call safe_alloc_ptr(Tr%df2d_y,isd,ied,JsdB,JedB)
+    !$omp target enter data map(to: Tr%ad2d_x) if(Tr%id_adx_2d > 0)
+    !$omp target enter data map(to: Tr%ad2d_y) if(Tr%id_ady_2d > 0)
     if (Tr%id_hbd_dfx_2d > 0) call safe_alloc_ptr(Tr%hbd_dfx_2d,IsdB,IedB,jsd,jed)
     if (Tr%id_hbd_dfy_2d > 0) call safe_alloc_ptr(Tr%hbd_dfy_2d,isd,ied,JsdB,JedB)
 
@@ -807,8 +809,8 @@ subroutine post_tracer_transport_diagnostics(G, GV, Reg, h_diag, diag)
     if (Tr%id_ady_param > 0) call post_data(Tr%id_ady_param, Tr%ad_y_param, diag, alt_h=h_diag)
     if (Tr%id_dfx > 0) call post_data(Tr%id_dfx, Tr%df_x, diag, alt_h=h_diag)
     if (Tr%id_dfy > 0) call post_data(Tr%id_dfy, Tr%df_y, diag, alt_h=h_diag)
-    if (Tr%id_adx_2d > 0) call post_data(Tr%id_adx_2d, Tr%ad2d_x, diag)
-    if (Tr%id_ady_2d > 0) call post_data(Tr%id_ady_2d, Tr%ad2d_y, diag)
+    if (Tr%id_adx_2d > 0) call post_data(Tr%id_adx_2d, Tr%ad2d_x, diag, on_device=.true.)
+    if (Tr%id_ady_2d > 0) call post_data(Tr%id_ady_2d, Tr%ad2d_y, diag, on_device=.true.)
     if (Tr%id_dfx_2d > 0) call post_data(Tr%id_dfx_2d, Tr%df2d_x, diag)
     if (Tr%id_dfy_2d > 0) call post_data(Tr%id_dfy_2d, Tr%df2d_y, diag)
     if (Tr%id_adv_xy > 0) call post_data(Tr%id_adv_xy, Tr%advection_xy, diag, alt_h=h_diag)
@@ -1062,6 +1064,13 @@ end subroutine tracer_registry_init
 !> This routine closes the tracer registry module.
 subroutine tracer_registry_end(Reg)
   type(tracer_registry_type), pointer :: Reg !< The tracer registry that will be deallocated
+
+  !$ integer :: m
+
+  !$ if (associated(Reg)) then ; do m=1,Reg%ntr
+    !$omp target exit data map(delete: Reg%Tr(m)%ad2d_x) if(associated(Reg%Tr(m)%ad2d_x))
+    !$omp target exit data map(delete: Reg%Tr(m)%ad2d_y) if(associated(Reg%Tr(m)%ad2d_y))
+  !$ enddo ; endif
   if (associated(Reg)) deallocate(Reg)
 end subroutine tracer_registry_end
 
