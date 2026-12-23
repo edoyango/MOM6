@@ -78,6 +78,12 @@ interface calculate_density
   module procedure calculate_stanley_density_2d
 end interface calculate_density
 
+!> Converts absolute salinity to practical salinity
+interface abs_saln_to_prac_saln
+  module procedure abs_saln_to_prac_saln_1d
+  module procedure abs_saln_to_prac_saln_3d
+end interface abs_saln_to_prac_saln
+
 !> Calculates specific volume of sea water from T, S and P
 interface calculate_spec_vol
   module procedure calc_spec_vol_scalar
@@ -2633,7 +2639,7 @@ end subroutine pot_temp_to_cons_temp
 !> Converts an array of absolute salinity to practical salinity.  The input arguments
 !! use the dimensionally rescaling as specified within the EOS type.  The output potential
 !! temperature uses this same scaling, but this can be replaced by the factor given by scale.
-subroutine abs_saln_to_prac_saln(S, prSaln, EOS, dom, scale)
+subroutine abs_saln_to_prac_saln_1d(S, prSaln, EOS, dom, scale)
   real, dimension(:), intent(in)    :: S        !< Absolute salinity [S ~> ppt]
   real, dimension(:), intent(inout) :: prSaln   !< Practical salinity [S ~> PSU]
   type(EOS_type),     intent(in)    :: EOS      !< Equation of state structure
@@ -2667,7 +2673,32 @@ subroutine abs_saln_to_prac_saln(S, prSaln, EOS, dom, scale)
     enddo
   endif
 
-end subroutine abs_saln_to_prac_saln
+end subroutine abs_saln_to_prac_saln_1d
+
+!> Converts a 3-d array of absolute salinity to practical salinity, with the output using the same
+!! dimensional rescaling as the input.
+subroutine abs_saln_to_prac_saln_3d(S, prSaln, EOS, dom)
+  real, dimension(:,:,:), intent(in)    :: S      !< Absolute salinity [S ~> ppt]
+  real, dimension(:,:,:), intent(inout) :: prSaln !< Practical salinity [S ~> PSU]
+  type(EOS_type),         intent(in)    :: EOS    !< Equation of state structure
+  integer,                intent(in)    :: dom(3,2) !< The domain of indices to work on, taking into
+                                                !! account that arrays start at 1.  The first index is
+                                                !! the rank and the second is the lower or upper bound.
+
+  ! Local variables
+  real, parameter :: Sprac_Sref = (35.0/35.16504) ! The TEOS 10 conversion factor to go from
+                                    ! reference salinity to practical salinity [PSU ppt-1]
+  integer :: i, j, k, is, ie, js, je, ks, ke
+
+  is = dom(1,1) ; ie = dom(1,2)
+  js = dom(2,1) ; je = dom(2,2)
+  ks = dom(3,1) ; ke = dom(3,2)
+
+  do concurrent (k=ks:ke, j=js:je, i=is:ie)
+    prSaln(i,j,k) = Sprac_Sref * S(i,j,k)
+  enddo
+
+end subroutine abs_saln_to_prac_saln_3d
 
 
 !> Converts an array of absolute salinity to practical salinity.  The input arguments

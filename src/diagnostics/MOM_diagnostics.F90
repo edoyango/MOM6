@@ -215,6 +215,7 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
   real, dimension(SZI_(G),SZJ_(G),SZK_(G))  :: uv  ! u x v at h-points          [L2 T-2 ~> m2 s-2]
 
   integer, dimension(2) :: EOSdom ! The i-computational domain for the equation of state
+  integer :: EOSdom_3d(3,2)       ! The 3-d computational domain for the equation of state
   integer i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz, nkmb
 
   real :: eta(SZI_(G),SZJ_(G),SZK_(GV)+1)  ! Interface heights, either relative to a reference
@@ -309,7 +310,7 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
   if (nkmb==0 .and. nz > 1) nkmb = nz
 
   !$ map_TS = associated(tv%T) .and. any([CS%id_thetaoga, CS%id_bigthetaoga, CS%id_soga, CS%id_abssoga, &
-  !$                                      CS%id_rhopot0, CS%id_rhopot2] > 0)
+  !$                                      CS%id_Sprac, CS%id_sob, CS%id_sosq, CS%id_rhopot0, CS%id_rhopot2] > 0)
   !$omp target enter data map(to: tv, tv%T, tv%S) if (map_TS)
 
   if (CS%id_u > 0) call post_data(CS%id_u, u, CS%diag, on_device=.true.)
@@ -542,17 +543,19 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
     ! so they need to converted to potential temperature and practical salinity
     ! for some diagnostics using TEOS-10 function calls.
     if ((CS%id_Sprac > 0) .or. (CS%id_sob > 0) .or. (CS%id_sosq >0)) then
-      EOSdom(:) = EOS_domain(G%HI)
-      do k=1,nz ; do j=js,je
-        call abs_saln_to_prac_saln(tv%S(:,j,k), work_3d(:,j,k), tv%eqn_of_state, EOSdom)
-      enddo ; enddo
-      if (CS%id_Sprac > 0) call post_data(CS%id_Sprac, work_3d, CS%diag)
-      if (CS%id_sob > 0) call post_data(CS%id_sob, work_3d(:,:,nz), CS%diag)
+      EOSdom_3d(1,:) = EOS_domain(G%HI)
+      EOSdom_3d(2,:) = [js - (G%jsd-1), je - (G%jsd-1)]
+      EOSdom_3d(3,:) = [1, nz]
+      !$omp target enter data map(alloc: work_3d)
+      call abs_saln_to_prac_saln(tv%S, work_3d, tv%eqn_of_state, EOSdom_3d)
+      ! TODO: Remove these copies once the area mean, the layer mean and sosq are calculated on the device.
+      !$omp target update from(work_3d(:,:,1)) if (CS%id_sosga > 0)
+      !$omp target update from(work_3d) if (any([CS%id_salt_layer_ave, CS%id_sosq] > 0))
+      if (CS%id_Sprac > 0) call post_data(CS%id_Sprac, work_3d, CS%diag, on_device=.true.)
+      if (CS%id_sob > 0) call post_data(CS%id_sob, work_3d(:,:,nz), CS%diag, on_device=.true.)
       ! volume mean salinity
       if (CS%id_soga>0) then
-        !$omp target enter data map(to: work_3d)
         soga = global_volume_mean(work_3d, h, G, GV, tmp_scale=US%S_to_ppt)
-        !$omp target exit data map(release: work_3d)
         call post_data(CS%id_soga, soga, CS%diag)
       endif
       ! volume mean absolute salinity
@@ -586,6 +589,7 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
         enddo ; enddo ; enddo
         call post_data(CS%id_sosq, work_3d, CS%diag)
       endif
+      !$omp target exit data map(delete: work_3d)
     endif
   else
     ! Internal T&S variables are potential temperature & practical salinity
