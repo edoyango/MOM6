@@ -241,6 +241,7 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
   real :: absurdly_small_freq2 ! Frequency squared used to avoid division by 0 [T-2 ~> s-2]
 
   integer :: k_list
+  !$ logical :: map_TS ! If true, diagnostics calculated on the device use temperature or salinity.
 
   real, dimension(SZK_(GV)) :: temp_layer_ave ! The average temperature in a layer [C ~> degC]
   real, dimension(SZK_(GV)) :: salt_layer_ave ! The average salinity in a layer [S ~> ppt]
@@ -306,6 +307,9 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
   ! This behavior is ANSI F77 but some compiler options can force at least
   ! one iteration that would break the following one-line workaround!
   if (nkmb==0 .and. nz > 1) nkmb = nz
+
+  !$ map_TS = associated(tv%T) .and. any([CS%id_thetaoga, CS%id_bigthetaoga, CS%id_soga, CS%id_abssoga] > 0)
+  !$omp target enter data map(to: tv, tv%T, tv%S) if (map_TS)
 
   if (CS%id_u > 0) call post_data(CS%id_u, u, CS%diag, on_device=.true.)
 
@@ -380,11 +384,17 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
 
   ! mass of liquid ocean (for Bouss, use Rho0) [R Z L2 ~> kg]
   if (CS%id_masso > 0) then
-    mass_cell(:,:) = 0.0
-    do k=1,nz ; do j=js,je ; do i=is,ie
-      mass_cell(i,j) = mass_cell(i,j) + (GV%H_to_RZ*h(i,j,k)) * G%areaT(i,j)
-    enddo ; enddo ; enddo
+    !$omp target enter data map(alloc: mass_cell)
+    do concurrent (j=G%jsd:G%jed, i=G%isd:G%ied)
+      mass_cell(i,j) = 0.0
+    enddo
+    do concurrent (j=js:je) DO_LOCALITY(local(k))
+      do k=1,nz ; do concurrent (i=is:ie)
+        mass_cell(i,j) = mass_cell(i,j) + (GV%H_to_RZ*h(i,j,k)) * G%areaT(i,j)
+      enddo ; enddo
+    enddo
     masso = reproducing_sum(mass_cell, unscale=US%RZL2_to_kg)
+    !$omp target exit data map(delete: mass_cell)
     call post_data(CS%id_masso, masso, CS%diag)
   endif
 
@@ -460,7 +470,10 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
       if (CS%id_tob > 0) call post_data(CS%id_tob, work_3d(:,:,nz), CS%diag)
       ! volume mean potential temperature
       if (CS%id_thetaoga>0) then
+        ! TODO: Remove this copy once cons_temp_to_pot_temp runs on the device.
+        !$omp target enter data map(to: work_3d)
         thetaoga = global_volume_mean(work_3d, h, G, GV, tmp_scale=US%C_to_degC)
+        !$omp target exit data map(release: work_3d)
         call post_data(CS%id_thetaoga, thetaoga, CS%diag)
       endif
       ! volume mean conservative temperature
@@ -536,7 +549,9 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
       if (CS%id_sob > 0) call post_data(CS%id_sob, work_3d(:,:,nz), CS%diag)
       ! volume mean salinity
       if (CS%id_soga>0) then
+        !$omp target enter data map(to: work_3d)
         soga = global_volume_mean(work_3d, h, G, GV, tmp_scale=US%S_to_ppt)
+        !$omp target exit data map(release: work_3d)
         call post_data(CS%id_soga, soga, CS%diag)
       endif
       ! volume mean absolute salinity
@@ -865,6 +880,8 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
     endif
     !$omp target exit data map(delete: cg1)
   endif
+
+  !$omp target exit data map(release: tv%T, tv%S, tv) if (map_TS)
 
 end subroutine calculate_diagnostic_fields
 

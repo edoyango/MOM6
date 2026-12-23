@@ -2,6 +2,8 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
+#include "do_concurrent_compat.h"
+
 !> Functions and routines to take area, volume, mass-weighted, layerwise, zonal or meridional means
 module MOM_spatial_means
 
@@ -325,6 +327,7 @@ function global_layer_mean(var, h, G, GV, scale, tmp_scale, unscale)
 end function global_layer_mean
 
 !> Find the global thickness-weighted mean of a variable. This uses reproducing sums.
+!! The device copies of var and h have to be current.
 function global_volume_mean(var, h, G, GV, scale, tmp_scale, unscale)
   type(ocean_grid_type),   intent(in)  :: G    !< The ocean's grid structure
   type(verticalGrid_type), intent(in)  :: GV   !< The ocean's vertical grid structure
@@ -370,15 +373,22 @@ function global_volume_mean(var, h, G, GV, scale, tmp_scale, unscale)
   scalefac = 1.0
   if (present(unscale)) then ; scalefac = unscale
   elseif (present(scale)) then ; scalefac = scale ; endif
-  tmpForSumming(:,:) = 0. ; sum_weight(:,:) = 0.
 
-  do k=1,nz ; do j=js,je ; do i=is,ie
-    weight_here  =  (GV%H_to_MKS * h(i,j,k)) * (G%areaT(i,j) * G%mask2dT(i,j))
-    tmpForSumming(i,j) = tmpForSumming(i,j) + scalefac * var(i,j,k) * weight_here
-    sum_weight(i,j) = sum_weight(i,j) + weight_here
-  enddo ; enddo ; enddo
+  !$omp target enter data map(alloc: tmpForSumming, sum_weight)
+  do concurrent (j=G%jsd:G%jed, i=G%isd:G%ied)
+    tmpForSumming(i,j) = 0. ; sum_weight(i,j) = 0.
+  enddo
+
+  do concurrent (j=js:je) DO_LOCALITY(local(k))
+    do k=1,nz ; do concurrent (i=is:ie) DO_LOCALITY(local(weight_here))
+      weight_here  =  (GV%H_to_MKS * h(i,j,k)) * (G%areaT(i,j) * G%mask2dT(i,j))
+      tmpForSumming(i,j) = tmpForSumming(i,j) + scalefac * var(i,j,k) * weight_here
+      sum_weight(i,j) = sum_weight(i,j) + weight_here
+    enddo ; enddo
+  enddo
   global_volume_mean = (reproducing_sum(tmpForSumming, unscale=temp_scale*G%US%L_to_m**2)) / &
                        (reproducing_sum(sum_weight, unscale=G%US%L_to_m**2))
+  !$omp target exit data map(delete: tmpForSumming, sum_weight)
 
 end function global_volume_mean
 
