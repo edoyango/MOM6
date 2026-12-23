@@ -258,7 +258,11 @@ subroutine SAL_init(h, tv, G, GV, US, param_file, CS, restart_CS)
         call MOM_read_data(filename, trim(ref_pbot_varname), CS%pbot_ref, G%Domain,&
                            scale=US%Pa_to_RL2_T2)
       case ("init")
+        !$omp target enter data map(to: tv, tv%T, tv%S) if (associated(tv%T))
+        !$omp target enter data map(to: CS%pbot_ref) map(alloc: tmp)
         call find_col_mass(h, tv, G, GV, US, tmp, CS%pbot_ref)
+        !$omp target exit data map(from: CS%pbot_ref) map(delete: tmp)
+        !$omp target exit data map(release: tv%T, tv%S, tv) if (associated(tv%T))
         ! Write reference bottom pressure file
         vars(1) = var_desc(trim(ref_pbot_varname), units="Pa", &
                            longname="Reference bottom pressure", &

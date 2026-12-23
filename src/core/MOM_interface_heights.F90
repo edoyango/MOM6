@@ -11,6 +11,7 @@ use MOM_density_integrals, only : int_specific_vol_dp, avg_specific_vol, int_den
 use MOM_debugging,     only : hchksum
 use MOM_error_handler, only : MOM_error, FATAL
 use MOM_EOS,           only : calculate_density, average_specific_vol, EOS_type, EOS_domain
+use MOM_EOS,           only : EOS_on_device, EOS_quadrature
 use MOM_file_parser,   only : log_version
 use MOM_grid,          only : ocean_grid_type
 use MOM_unit_scaling,  only : unit_scale_type
@@ -425,7 +426,8 @@ subroutine find_col_avg_SpV(h, SpV_avg, tv, G, GV, US, halo_size)
 
 end subroutine find_col_avg_SpV
 
-!> Calculate the integrated mass of the water column.
+!> Calculate the integrated mass of the water column.  The device copies of h, T and S have to be
+!! current, and the results are only set on the device.
 subroutine find_col_mass(h, tv, G, GV, US, mass, p_bot, p_surf)
   type(ocean_grid_type),                      intent(in)  :: G    !< The ocean's grid structure.
   type(verticalGrid_type),                    intent(in)  :: GV   !< The ocean's vertical grid structure.
@@ -446,47 +448,65 @@ subroutine find_col_mass(h, tv, G, GV, US, mass, p_bot, p_surf)
     z_top, & ! Height of the top of a layer [Z ~> m].
     z_bot, & ! Height of the bottom of a layer [Z ~> m].
     dp       ! Change in hydrostatic pressure across a layer [R L2 T-2 ~> Pa].
+  !$ logical :: dp_on_device ! If true, int_density_dz runs on the device for this equation of state.
   integer :: i, j, k, is, ie, js, je, isq, ieq, jsq, jeq, nz
 
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
   isq = G%iscB ; ieq = G%iecB ; jsq = G%jscB ; jeq = G%jecB
   nz = GV%ke
 
-  do j=js,je ; do i=is,ie ; mass(i,j) = 0.0 ; enddo ; enddo
+  do concurrent (j=js:je, i=is:ie)
+    mass(i,j) = 0.0
+  enddo
   if (GV%Boussinesq) then
     if (associated(tv%eqn_of_state)) then
       I_gEarth = 1.0 / GV%g_Earth
-      do j=jsq,jeq+1 ; do i=isq,ieq+1 ; z_bot(i,j) = 0.0 ; enddo ; enddo
+      !$ dp_on_device = EOS_on_device(tv%eqn_of_state) .or. EOS_quadrature(tv%eqn_of_state)
+      !$omp target enter data map(alloc: z_top, z_bot, dp)
+      do concurrent (j=jsq:jeq+1, i=isq:ieq+1)
+        z_bot(i,j) = 0.0
+      enddo
       do k=1,nz
         ! NOTE: int_density_z expects z_top and z_bot values from [ij]sq to [ij]eq+1
-        do j=jsq,jeq+1 ; do i=isq,ieq+1
+        do concurrent (j=jsq:jeq+1, i=isq:ieq+1)
           z_top(i,j) = z_bot(i,j)
           z_bot(i,j) = z_top(i,j) - GV%H_to_Z * h(i,j,k)
-        enddo ; enddo
+        enddo
+        !$omp target update from(z_top, z_bot) if (.not.dp_on_device)
         call int_density_dz(tv%T(:,:,k), tv%S(:,:,k), z_top, z_bot, 0.0, GV%Rho0, GV%g_Earth, &
                             G%HI, tv%eqn_of_state, US, dp)
-        do j=js,je ; do i=is,ie
+        !$omp target update to(dp) if (.not.dp_on_device)
+        do concurrent (j=js:je, i=is:ie)
           mass(i,j) = mass(i,j) + dp(i,j) * I_gEarth
+        enddo
+      enddo
+      !$omp target exit data map(delete: z_top, z_bot, dp)
+    else
+      do concurrent (j=js:je) DO_LOCALITY(local(k))
+        do k=1,nz ; do concurrent (i=is:ie)
+          mass(i,j) = mass(i,j) + (GV%H_to_Z * GV%Rlay(k)) * h(i,j,k)
         enddo ; enddo
       enddo
-    else
-      do k=1,nz ; do j=js,je ; do i=is,ie
-        mass(i,j) = mass(i,j) + (GV%H_to_Z * GV%Rlay(k)) * h(i,j,k)
-      enddo ; enddo ; enddo
     endif
   else
-    do k=1,nz ; do j=js,je ; do i=is,ie
-      mass(i,j) = mass(i,j) + GV%H_to_RZ * h(i,j,k)
-    enddo ; enddo ; enddo
+    do concurrent (j=js:je) DO_LOCALITY(local(k))
+      do k=1,nz ; do concurrent (i=is:ie)
+        mass(i,j) = mass(i,j) + GV%H_to_RZ * h(i,j,k)
+      enddo ; enddo
+    enddo
   endif
 
   if (present(p_bot)) then
-    do j=js,je ; do i=is,ie
+    do concurrent (j=js:je, i=is:ie)
       p_bot(i,j) = GV%g_Earth * mass(i,j)
-    enddo ; enddo
-    if (present(p_surf)) then ; if (associated(p_surf)) then ; do j=js,je ; do i=is,ie
-      p_bot(i,j) = p_bot(i,j) + p_surf(i,j)
-    enddo ; enddo ; endif ; endif
+    enddo
+    if (present(p_surf)) then ; if (associated(p_surf)) then
+      !$omp target enter data map(to: p_surf)
+      do concurrent (j=js:je, i=is:ie)
+        p_bot(i,j) = p_bot(i,j) + p_surf(i,j)
+      enddo
+      !$omp target exit data map(release: p_surf)
+    endif ; endif
   endif
 
 end subroutine find_col_mass

@@ -310,7 +310,8 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
   if (nkmb==0 .and. nz > 1) nkmb = nz
 
   !$ map_TS = associated(tv%T) .and. any([CS%id_thetaoga, CS%id_bigthetaoga, CS%id_soga, CS%id_abssoga, &
-  !$                                      CS%id_Sprac, CS%id_sob, CS%id_sosq, CS%id_rhopot0, CS%id_rhopot2] > 0)
+  !$                                      CS%id_Sprac, CS%id_sob, CS%id_sosq, CS%id_rhopot0, CS%id_rhopot2, &
+  !$                                      CS%id_pbo, CS%id_col_mass] > 0)
   !$omp target enter data map(to: tv, tv%T, tv%S) if (map_TS)
 
   if (CS%id_u > 0) call post_data(CS%id_u, u, CS%diag, on_device=.true.)
@@ -1069,13 +1070,15 @@ subroutine calculate_vertical_integrals(h, tv, p_surf, G, GV, US, CS)
   endif
 
   if (CS%id_col_mass > 0 .or. CS%id_pbo > 0) then
+    !$omp target enter data map(alloc: mass, btm_pres)
     if (CS%id_pbo > 0) then
       call find_col_mass(h, tv, G, GV, US, mass, btm_pres, p_surf)
-      call post_data(CS%id_pbo, btm_pres, CS%diag)
+      call post_data(CS%id_pbo, btm_pres, CS%diag, on_device=.true.)
     else
       call find_col_mass(h, tv, G, GV, US, mass)
     endif
-    if (CS%id_col_mass > 0) call post_data(CS%id_col_mass, mass, CS%diag)
+    if (CS%id_col_mass > 0) call post_data(CS%id_col_mass, mass, CS%diag, on_device=.true.)
+    !$omp target exit data map(delete: mass, btm_pres)
   endif
   if (CS%id_t20d > 0 .or. CS%id_t17d > 0) then
     call PPM%init(GV%ke, h_neglect=0.)
