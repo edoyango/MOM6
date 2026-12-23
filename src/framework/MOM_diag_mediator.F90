@@ -163,6 +163,8 @@ end type diag_grids_type
 !> Stores all the remapping grids and the model's native space thicknesses
 type, public :: diag_grid_storage
   integer                                          :: num_diag_coords !< Number of target coordinates
+  logical                                          :: mapped = .false. !< True once the arrays have been mapped
+                                                                      !! to the device, when they are first set
   real, dimension(:,:,:), allocatable              :: h_state         !< Layer thicknesses in native
                                                                       !! space [H ~> m or kg m-2]
   type(diag_grids_type), dimension(:), allocatable :: diag_grids      !< Primarily empty, except h field
@@ -4489,11 +4491,21 @@ subroutine diag_copy_diag_to_storage(grid_storage, h_state, diag)
   ! Don't do anything else if there are no remapped coordinates
   if (grid_storage%num_diag_coords < 1) return
 
-  grid_storage%h_state(:,:,:) = h_state(:,:,:)
+  !$ if (.not.grid_storage%mapped) then
+    !$omp target enter data map(alloc: grid_storage%h_state)
+    !$ do m = 1,grid_storage%num_diag_coords
+      !$omp target enter data map(alloc: grid_storage%diag_grids(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
+    !$ enddo
+    !$ grid_storage%mapped = .true.
+  !$ endif
+
+  call copy_thicknesses(diag%G, diag%GV%ke, h_state, grid_storage%h_state)
   do m = 1,grid_storage%num_diag_coords
     if (diag%diag_remap_cs(m)%nz > 0) &
-      grid_storage%diag_grids(m)%h(:,:,:) = diag%diag_remap_cs(m)%h(:,:,:)
+      call copy_thicknesses(diag%G, diag%diag_remap_cs(m)%nz, diag%diag_remap_cs(m)%h, grid_storage%diag_grids(m)%h)
   enddo
+  ! TODO: Remove this once the diagnostics that use h_state are calculated and posted on the device.
+  !$omp target update from(grid_storage%h_state) if(diag_fields_in_use(diag))
 
 end subroutine diag_copy_diag_to_storage
 
@@ -4510,8 +4522,8 @@ subroutine diag_copy_storage_to_diag(diag, grid_storage)
   diag%diag_grid_overridden = .true.
   do m = 1,grid_storage%num_diag_coords
     if (diag%diag_remap_cs(m)%nz > 0) &
-      diag%diag_remap_cs(m)%h(:,:,:) = grid_storage%diag_grids(m)%h(:,:,:)
-    !$omp target update to(diag%diag_remap_cs(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
+      call copy_thicknesses(diag%G, diag%diag_remap_cs(m)%nz, grid_storage%diag_grids(m)%h, diag%diag_remap_cs(m)%h)
+    !$omp target update from(diag%diag_remap_cs(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
   enddo
 
 end subroutine diag_copy_storage_to_diag
@@ -4525,9 +4537,17 @@ subroutine diag_save_grids(diag)
   ! Don't do anything else if there are no remapped coordinates
   if (diag%num_diag_coords < 1) return
 
+  !$ if (.not.diag%diag_grid_temp%mapped) then
+    !$ do m = 1,diag%num_diag_coords
+      !$omp target enter data map(alloc: diag%diag_grid_temp%diag_grids(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
+    !$ enddo
+    !$ diag%diag_grid_temp%mapped = .true.
+  !$ endif
+
   do m = 1,diag%num_diag_coords
     if (diag%diag_remap_cs(m)%nz > 0) &
-      diag%diag_grid_temp%diag_grids(m)%h(:,:,:) = diag%diag_remap_cs(m)%h(:,:,:)
+      call copy_thicknesses(diag%G, diag%diag_remap_cs(m)%nz, diag%diag_remap_cs(m)%h, &
+                            diag%diag_grid_temp%diag_grids(m)%h)
   enddo
 
 end subroutine diag_save_grids
@@ -4544,8 +4564,9 @@ subroutine diag_restore_grids(diag)
   diag%diag_grid_overridden = .false.
   do m = 1,diag%num_diag_coords
     if (diag%diag_remap_cs(m)%nz > 0) &
-      diag%diag_remap_cs(m)%h(:,:,:) = diag%diag_grid_temp%diag_grids(m)%h(:,:,:)
-    !$omp target update to(diag%diag_remap_cs(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
+      call copy_thicknesses(diag%G, diag%diag_remap_cs(m)%nz, diag%diag_grid_temp%diag_grids(m)%h, &
+                            diag%diag_remap_cs(m)%h)
+    !$omp target update from(diag%diag_remap_cs(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
   enddo
 
 end subroutine diag_restore_grids
@@ -4560,9 +4581,11 @@ subroutine diag_grid_storage_end(grid_storage)
   if (grid_storage%num_diag_coords < 1) return
 
   ! Deallocate memory for the native space
+  !$omp target exit data map(delete: grid_storage%h_state)
   deallocate(grid_storage%h_state)
   ! Loop through and deallocate memory for the grid on each target coordinate
   do m = 1, grid_storage%num_diag_coords
+    !$omp target exit data map(delete: grid_storage%diag_grids(m)%h)
     deallocate(grid_storage%diag_grids(m)%h)
   enddo
   ! Deallocate diagnostic remapping structures

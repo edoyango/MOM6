@@ -24,7 +24,7 @@ use MOM_diag_mediator,        only : disable_averaging, post_data, safe_alloc_pt
 use MOM_diag_mediator,        only : register_diag_field, register_cell_measure
 use MOM_diag_mediator,        only : set_axes_info, diag_ctrl, diag_masks_set
 use MOM_diag_mediator,        only : set_masks_for_axes
-use MOM_diag_mediator,        only : diag_grid_storage, diag_grid_storage_init
+use MOM_diag_mediator,        only : diag_grid_storage, diag_grid_storage_init, diag_grid_storage_end
 use MOM_diag_mediator,        only : diag_save_grids, diag_restore_grids
 use MOM_diag_mediator,        only : diag_copy_storage_to_diag, diag_copy_diag_to_storage
 use MOM_diag_mediator,        only : diag_fields_in_use
@@ -957,8 +957,8 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
       ! advective tendencies.  If there are more than one dynamics steps per advective
       ! step (i.e DT_THERM > DT), this needs to be stored at the first dynamics call.
       if (.not.CS%preadv_h_stored .and. (CS%t_dyn_rel_adv == 0.)) then
-        ! Copy h to the host only if diagnostics are in use and there are diagnostic grids to store it for.
-        !$omp target update from(h) if (diag_fields_in_use(CS%diag) .and. (CS%diag_pre_dyn%num_diag_coords >= 1))
+        ! TODO: Remove this once the horizontal averages and the downsampling run on the device.
+        !$omp target update from(h) if (diag_fields_in_use(CS%diag))
         call diag_copy_diag_to_storage(CS%diag_pre_dyn, h, CS%diag)
         CS%preadv_h_stored = .true.
       endif
@@ -5097,6 +5097,8 @@ subroutine MOM_end(CS)
   endif
 
   call MOM_diagnostics_end(CS%diagnostics_CSp, CS%ADp, CS%CDp)
+  call diag_grid_storage_end(CS%diag_pre_sync)
+  call diag_grid_storage_end(CS%diag_pre_dyn)
 
   if (CS%offline_tracer_mode) call offline_transport_end(CS%offline_CSp)
 
