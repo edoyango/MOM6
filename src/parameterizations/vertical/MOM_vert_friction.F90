@@ -975,9 +975,9 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
     if (CS%id_dv_dt_visc_gl90 > 0) &
       call post_data(CS%id_dv_dt_visc_gl90, ADp%dv_dt_visc_gl90, CS%diag)
     if (present(taux_bot) .and. (CS%id_taux_bot > 0)) &
-      call post_data(CS%id_taux_bot, taux_bot, CS%diag)
+      call post_data(CS%id_taux_bot, taux_bot, CS%diag, on_device=.true.)
     if (present(tauy_bot) .and. (CS%id_tauy_bot > 0)) &
-      call post_data(CS%id_tauy_bot, tauy_bot, CS%diag)
+      call post_data(CS%id_tauy_bot, tauy_bot, CS%diag, on_device=.true.)
     if (CS%id_du_dt_str > 0) &
       call post_data(CS%id_du_dt_str, ADp%du_dt_str, CS%diag)
     if (CS%id_dv_dt_str > 0) &
