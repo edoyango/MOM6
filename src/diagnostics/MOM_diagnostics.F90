@@ -23,7 +23,7 @@ use MOM_diag_mediator,     only : diag_grid_storage
 use MOM_diag_mediator,     only : diag_save_grids, diag_restore_grids, diag_copy_storage_to_diag
 use MOM_domains,           only : create_group_pass, do_group_pass, group_pass_type
 use MOM_domains,           only : To_North, To_East
-use MOM_EOS,               only : calculate_density, calculate_density_derivs, EOS_domain
+use MOM_EOS,               only : calculate_density, calculate_density_derivs, EOS_domain, EOS_on_device
 use MOM_EOS,               only : cons_temp_to_pot_temp, pot_temp_to_cons_temp
 use MOM_EOS,               only : prac_saln_to_abs_saln, abs_saln_to_prac_saln
 use MOM_error_handler,     only : MOM_error, FATAL, WARNING
@@ -308,7 +308,8 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
   ! one iteration that would break the following one-line workaround!
   if (nkmb==0 .and. nz > 1) nkmb = nz
 
-  !$ map_TS = associated(tv%T) .and. any([CS%id_thetaoga, CS%id_bigthetaoga, CS%id_soga, CS%id_abssoga] > 0)
+  !$ map_TS = associated(tv%T) .and. any([CS%id_thetaoga, CS%id_bigthetaoga, CS%id_soga, CS%id_abssoga, &
+  !$                                      CS%id_rhopot0, CS%id_rhopot2] > 0)
   !$omp target enter data map(to: tv, tv%T, tv%S) if (map_TS)
 
   if (CS%id_u > 0) call post_data(CS%id_u, u, CS%diag, on_device=.true.)
@@ -745,24 +746,16 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
 
   if (associated(tv%eqn_of_state)) then
     EOSdom(:) = EOS_domain(G%HI)
+    !$omp target enter data map(alloc: Rcv) if (any([CS%id_rhopot0, CS%id_rhopot2] > 0))
     if (CS%id_rhopot0 > 0) then
-      pressure_1d(:) = 0.
-      !$OMP parallel do default(shared)
-      do k=1,nz ; do j=js,je
-        call calculate_density(tv%T(:,j,k), tv%S(:,j,k),  pressure_1d, Rcv(:,j,k), &
-                                tv%eqn_of_state, EOSdom)
-      enddo ; enddo
-      if (CS%id_rhopot0 > 0) call post_data(CS%id_rhopot0, Rcv, CS%diag)
+      call find_potential_density(tv, 0., Rcv, G, GV)
+      call post_data(CS%id_rhopot0, Rcv, CS%diag, on_device=.true.)
     endif
     if (CS%id_rhopot2 > 0) then
-      pressure_1d(:) = 2.0e7*US%Pa_to_RL2_T2 ! 2000 dbars
-      !$OMP parallel do default(shared)
-      do k=1,nz ; do j=js,je
-        call calculate_density(tv%T(:,j,k), tv%S(:,j,k),  pressure_1d, Rcv(:,j,k), &
-                                tv%eqn_of_state, EOSdom)
-      enddo ; enddo
-      if (CS%id_rhopot2 > 0) call post_data(CS%id_rhopot2, Rcv, CS%diag)
+      call find_potential_density(tv, 2.0e7*US%Pa_to_RL2_T2, Rcv, G, GV) ! 2000 dbars
+      call post_data(CS%id_rhopot2, Rcv, CS%diag, on_device=.true.)
     endif
+    !$omp target exit data map(delete: Rcv) if (any([CS%id_rhopot0, CS%id_rhopot2] > 0))
     if (CS%id_rhoinsitu > 0) then
       !$OMP parallel do default(shared) private(pressure_1d)
       do j=js,je
@@ -884,6 +877,46 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
   !$omp target exit data map(release: tv%T, tv%S, tv) if (map_TS)
 
 end subroutine calculate_diagnostic_fields
+
+!> Calculates the potential density relative to a uniform reference pressure.  The device copies of
+!! temperature and salinity have to be current, and the result is only set on the device.
+subroutine find_potential_density(tv, p_ref, rho, G, GV)
+  type(ocean_grid_type),   intent(in)    :: G    !< The ocean's grid structure
+  type(verticalGrid_type), intent(in)    :: GV   !< The ocean's vertical grid structure
+  type(thermo_var_ptrs),   intent(in)    :: tv   !< A structure pointing to various
+                                                 !! thermodynamic variables
+  real,                    intent(in)    :: p_ref !< The reference pressure [R L2 T-2 ~> Pa]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                           intent(inout) :: rho  !< Potential density [R ~> kg m-3]
+
+  ! Local variables
+  real :: pressure(SZI_(G),SZJ_(G),SZK_(GV)) ! The reference pressure at every point [R L2 T-2 ~> Pa]
+  real :: pressure_1d(SZI_(G)) ! The reference pressure for a row of points [R L2 T-2 ~> Pa]
+  integer :: EOSdom(3,2) ! The computational domain for the equation of state
+  integer :: i, j, k, is, ie, js, je, nz
+
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec ; nz = GV%ke
+  EOSdom(1,:) = EOS_domain(G%HI)
+  EOSdom(2,:) = [js - (G%jsd-1), je - (G%jsd-1)]
+  EOSdom(3,:) = [1, nz]
+
+  if (EOS_on_device(tv%eqn_of_state)) then
+    !$omp target enter data map(alloc: pressure)
+    do concurrent (k=1:nz, j=js:je, i=is:ie)
+      pressure(i,j,k) = p_ref
+    enddo
+    call calculate_density(tv%T, tv%S, pressure, rho, tv%eqn_of_state, EOSdom)
+    !$omp target exit data map(delete: pressure)
+  else
+    pressure_1d(:) = p_ref
+    !$OMP parallel do default(shared)
+    do k=1,nz ; do j=js,je
+      call calculate_density(tv%T(:,j,k), tv%S(:,j,k), pressure_1d, rho(:,j,k), tv%eqn_of_state, EOSdom(1,:))
+    enddo ; enddo
+    !$omp target update to(rho)
+  endif
+
+end subroutine find_potential_density
 
 !> This subroutine finds the location of R_in in an increasing ordered
 !! list, Rlist, returning as k the element such that

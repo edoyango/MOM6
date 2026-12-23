@@ -36,6 +36,7 @@ public EOS_domain
 public EOS_init
 public EOS_manual_init
 public EOS_quadrature
+public EOS_on_device
 ! public EOS_use_linear
 public EOS_fit_range
 public EOS_unit_tests
@@ -2716,6 +2717,15 @@ logical function EOS_quadrature(EOS)
   EOS_quadrature  = EOS%EOS_quadrature
 
 end function EOS_quadrature
+
+!> Returns true if calculate_density, with 2-d or 3-d arguments, and the analytic layer integrals
+!! of density run on the device for this equation of state.
+logical function EOS_on_device(EOS)
+  type(EOS_type), intent(in) :: EOS   !< Equation of state structure
+
+  EOS_on_device = (EOS%form_of_EOS == EOS_WRIGHT) .or. (EOS%form_of_EOS == EOS_ROQUET_RHO)
+
+end function EOS_on_device
 
 !> Runs unit tests for consistency on the equations of state.
 !! This should only be called from a single/root thread.
