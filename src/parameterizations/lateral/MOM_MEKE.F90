@@ -996,7 +996,7 @@ subroutine step_forward_MEKE(MEKE, h, SN_u, SN_v, visc, dt, G, GV, US, CS, hu, h
     call post_data(CS%id_Ut, tmp, CS%diag)
   endif
   if (CS%id_Kh>0) call post_data(CS%id_Kh, MEKE%Kh, CS%diag)
-  if (CS%id_Ku>0) call post_data(CS%id_Ku, MEKE%Ku, CS%diag)
+  if (CS%id_Ku>0) call post_data(CS%id_Ku, MEKE%Ku, CS%diag, on_device=.true.)
   if (CS%id_Au>0) call post_data(CS%id_Au, MEKE%Au, CS%diag)
   if (CS%id_KhMEKE_u>0) call post_data(CS%id_KhMEKE_u, Kh_u, CS%diag)
   if (CS%id_KhMEKE_v>0) call post_data(CS%id_KhMEKE_v, Kh_v, CS%diag)

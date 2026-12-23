@@ -206,8 +206,7 @@ subroutine set_opacity(optics, sw_total, sw_vis_dir, sw_vis_dif, sw_nir_dir, sw_
           Pen_SW_tot(i,j) = Pen_SW_tot(i,j) + optics%sw_pen_band(n,i,j)
         enddo
       enddo
-      !$omp target update from(Pen_SW_tot)
-      call post_data(CS%id_sw_pen, Pen_SW_tot, CS%diag)
+      call post_data(CS%id_sw_pen, Pen_SW_tot, CS%diag, on_device=.true.)
     endif
     if (CS%id_sw_vis_pen > 0) then
       if (CS%opacity_scheme == MANIZZA_05) then
