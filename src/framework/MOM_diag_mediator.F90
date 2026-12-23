@@ -2305,6 +2305,8 @@ subroutine post_xy_average(diag_cs, diag, field)
     call assert(IMPLIES(.not. diag%axes%is_layer, nz == remap_nz+1), &
               'post_xy_average: interface field dimension mismatch.')
 
+    ! TODO: Remove this once the horizontal averages are calculated on the device.
+    !$omp target update from(diag_cs%diag_remap_cs(coord)%h) if(diag%axes%is_layer)
     call horizontally_average_diag_field(diag_cs%G, diag_cs%GV, &
                                          diag_cs%diag_remap_cs(coord)%h, &
                                          staggered_in_x, staggered_in_y, &
@@ -4531,7 +4533,6 @@ subroutine diag_copy_storage_to_diag(diag, grid_storage)
   do m = 1,grid_storage%num_diag_coords
     if (diag%diag_remap_cs(m)%nz > 0) &
       call copy_thicknesses(diag%G, diag%diag_remap_cs(m)%nz, grid_storage%diag_grids(m)%h, diag%diag_remap_cs(m)%h)
-    !$omp target update from(diag%diag_remap_cs(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
   enddo
 
 end subroutine diag_copy_storage_to_diag
@@ -4574,7 +4575,6 @@ subroutine diag_restore_grids(diag)
     if (diag%diag_remap_cs(m)%nz > 0) &
       call copy_thicknesses(diag%G, diag%diag_remap_cs(m)%nz, diag%diag_grid_temp%diag_grids(m)%h, &
                             diag%diag_remap_cs(m)%h)
-    !$omp target update from(diag%diag_remap_cs(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
   enddo
 
 end subroutine diag_restore_grids

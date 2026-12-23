@@ -538,8 +538,6 @@ subroutine diag_remap_update_block(remap_cs, G, GV, h, T, S, eqn_of_state, botto
 
   !$omp target exit data map(release: h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
   !$omp target exit data map(release: T, S) if(is_rho .and. on_device)
-  ! The host copy of the grid is also used, by the remapping of the fields that are posted from the host.
-  !$omp target update from(h_target)
   !$omp target exit data map(release: h) if(on_device)
   !$omp target exit data map(release: h_target, bottom_depth)
   deallocate(h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
@@ -584,6 +582,9 @@ subroutine diag_remap_do_remap(remap_cs, G, GV, US, h, OBC_u, OBC_v, staggered_i
 
   use_blocks = .false.
   if (present(on_device)) use_blocks = on_device .and. diag_remap_fields_use_blocks(remap_cs)
+
+  ! TODO: Remove this once all fields are remapped on the device.
+  !$omp target update from(remap_cs%h) if(.not.use_blocks)
 
   if (use_blocks .and. associated(mask)) then
     call do_remap_block(remap_cs, G, GV, US, isdf, jsdf, h, remap_cs%h, OBC_u, OBC_v, staggered_in_x, &
@@ -993,7 +994,7 @@ subroutine vertically_reintegrate_diag_field(remap_cs, G, h, h_target, OBC_u, OB
   if (present(on_device)) use_blocks = on_device .and. diag_remap_fields_use_blocks(remap_cs)
 
   ! TODO: Remove this once all fields are reintegrated on the device.
-  !$omp target update from(h) if(.not.use_blocks)
+  !$omp target update from(h, h_target) if(.not.use_blocks)
 
   if (use_blocks .and. associated(mask)) then
     call vertically_reintegrate_field_block(remap_cs, G, isdf, jsdf, h, h_target, OBC_u, OBC_v, &
@@ -1312,6 +1313,9 @@ subroutine vertically_interpolate_diag_field(remap_cs, G, h, OBC_u, OBC_v, stagg
 
   isdf = G%isd ; if (staggered_in_x) Isdf = G%IsdB
   jsdf = G%jsd ; if (staggered_in_y) Jsdf = G%JsdB
+
+  ! TODO: Remove this once the fields are interpolated on the device.
+  !$omp target update from(remap_cs%h)
 
   if (associated(mask)) then
     call vertically_interpolate_field(remap_cs, G, isdf, jsdf, h, OBC_u, OBC_v, staggered_in_x, staggered_in_y, &
