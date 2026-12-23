@@ -1212,11 +1212,14 @@ subroutine calculate_energy_diagnostics(u, v, h, uh, vh, ADp, CDp, G, GV, US, CS
 
   KE_u(:,:) = 0. ; KE_v(:,:) = 0.
 
-  do k=1,nz ; do j=js,je ; do i=is,ie
+  !$omp target enter data map(alloc: KE)
+  do concurrent (k=1:nz, j=js:je, i=is:ie)
     KE(i,j,k) = (((u(I,j,k) * u(I,j,k)) + (u(I-1,j,k) * u(I-1,j,k))) &
                + ((v(i,J,k) * v(i,J,k)) + (v(i,J-1,k) * v(i,J-1,k)))) * 0.25
-  enddo ; enddo ; enddo
-  if (CS%id_KE > 0) call post_data(CS%id_KE, KE, CS%diag)
+  enddo
+  if (CS%id_KE > 0) call post_data(CS%id_KE, KE, CS%diag, on_device=.true.)
+  !$omp target update from(KE) if (CS%KE_term_on)
+  !$omp target exit data map(delete: KE)
 
   if (CS%KE_term_on .and. .not.G%symmetric) then
     call create_group_pass(CS%pass_KE_uv, KE_u, KE_v, G%Domain, To_North+To_East)
