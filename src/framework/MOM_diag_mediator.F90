@@ -1684,6 +1684,7 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
   logical :: dev        ! True if the data are posted from the device
   logical :: need_host  ! True if a variant of this diagnostic needs the data on the host
   logical :: dev_post   ! True if a remapped variant is remapped and sent to the diag manager on the device
+  logical :: alt_h_on_device ! True if alt_h is a stored thickness, which is only current on the device
   real, dimension(:,:,:), allocatable :: remapped_field !< The vertically remapped diagnostic [A ~> a]
   logical :: staggered_in_x, staggered_in_y, dz_diag_needed, dz_begin_needed
   real, dimension(:,:,:), pointer :: h_diag => NULL() !< A pointer to the thickness to use for vertically
@@ -1695,8 +1696,10 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
   if (id_clock_diag_mediator>0) call cpu_clock_begin(id_clock_diag_mediator)
 
   ! For intensive variables only, we can choose to use a different diagnostic grid to map to
+  alt_h_on_device = .false.
   if (present(alt_h)) then
     h_diag => alt_h
+    alt_h_on_device = diag_cs%diag_grid_overridden
   else
     h_diag => diag_cs%h
   endif
@@ -1745,6 +1748,8 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
 
   ! Determine the diagnostic grid spacing in height units, if it is needed.
   if (dz_diag_needed) then
+    ! TODO: Remove this once thickness_to_dz is called on the device.
+    !$omp target update from(h_diag) if(alt_h_on_device)
     call thickness_to_dz(h_diag, diag_cs%tv, dz_diag, diag_cs%G, diag_cs%GV, diag_cs%US, halo_size=1)
   endif
 
@@ -1806,6 +1811,9 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
                 diag_cs%G, diag_cs%GV, diag_cs%US, dz_diag, diag_cs%OBC_u, diag_cs%OBC_v, &
                 staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field, on_device=dev)
       else
+        ! TODO: Remove this once all fields are remapped on the device.
+        !$omp target update from(h_diag) if(alt_h_on_device .and. .not.(dev .and. &
+        !$omp   diag_remap_fields_use_blocks(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number))))
         call diag_remap_do_remap(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), &
                 diag_cs%G, diag_cs%GV, diag_cs%US, h_diag, diag_cs%OBC_u, diag_cs%OBC_v, &
                 staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field, on_device=dev)
@@ -1836,6 +1844,8 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
                 diag_cs%G, dz_diag, diag_cs%OBC_u, diag_cs%OBC_v, staggered_in_x, staggered_in_y, &
                 diag%axes%mask3d, field, remapped_field)
       else
+        ! TODO: Remove this once the fields are interpolated on the device.
+        !$omp target update from(h_diag) if(alt_h_on_device)
         call vertically_interpolate_diag_field(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), &
                 diag_cs%G, h_diag, diag_cs%OBC_u, diag_cs%OBC_v, staggered_in_x, staggered_in_y, &
                 diag%axes%mask3d, field, remapped_field)
@@ -4504,8 +4514,6 @@ subroutine diag_copy_diag_to_storage(grid_storage, h_state, diag)
     if (diag%diag_remap_cs(m)%nz > 0) &
       call copy_thicknesses(diag%G, diag%diag_remap_cs(m)%nz, diag%diag_remap_cs(m)%h, grid_storage%diag_grids(m)%h)
   enddo
-  ! TODO: Remove this once the diagnostics that use h_state are calculated and posted on the device.
-  !$omp target update from(grid_storage%h_state) if(diag_fields_in_use(diag))
 
 end subroutine diag_copy_diag_to_storage
 
