@@ -1110,8 +1110,9 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
     if (MOM_state_is_synchronized(CS)) then
     !### Perhaps this should be if (CS%t_dyn_rel_thermo == 0.0)
       ! Copy the state to the host only if the diagnostics, debugging or ensemble code read it.
-      !$omp target update from(u, v, h, CS%uhtr, CS%vhtr) &
-      !$omp   if (diag_fields_in_use(CS%diag) .or. CS%debug .or. CS%ensemble_ocean)
+      ! The diagnostics copy the velocities and transports themselves when they need them.
+      !$omp target update from(h) if (diag_fields_in_use(CS%diag) .or. CS%debug .or. CS%ensemble_ocean)
+      !$omp target update from(u, v, CS%uhtr, CS%vhtr) if (CS%debug .or. CS%ensemble_ocean)
       call cpu_clock_begin(id_clock_other) ; call cpu_clock_begin(id_clock_diagnostics)
       ! Diagnostics that require the complete state to be up-to-date can be calculated.
 

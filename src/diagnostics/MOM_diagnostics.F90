@@ -262,6 +262,8 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
   if (.not. CS%initialized) call MOM_error(FATAL, &
          "calculate_diagnostic_fields: Module must be initialized before used.")
 
+  ! TODO: Remove this copy once the time derivatives, usq, vsq and uv are calculated on the device.
+  !$omp target update from(u, v) if (any([CS%num_time_deriv, CS%id_usq, CS%id_vsq, CS%id_uv] > 0))
   call calculate_derivs(dt, G, CS)
 
   if (dt > 0.0) then
