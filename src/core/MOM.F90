@@ -1187,6 +1187,8 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
     if (CS%rotate_index) then
       allocate(sfc_state_diag)
       call rotate_surface_state(sfc_state, sfc_state_diag, G, turns)
+      !$omp target enter data map(to: sfc_state_diag)
+      !$omp target enter data map(to: sfc_state_diag%u, sfc_state_diag%v)
     else
       sfc_state_diag => sfc_state
     endif
@@ -1215,6 +1217,8 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
     call disable_averaging(CS%diag)
     call cpu_clock_end(id_clock_diagnostics)
     if (CS%rotate_index) then
+      !$omp target exit data map(delete: sfc_state_diag%u, sfc_state_diag%v)
+      !$omp target exit data map(delete: sfc_state_diag)
       call deallocate_surface_state(sfc_state_diag)
     endif
     if (showCallTree) call callTree_waypoint("Done with end cycle diagnostics (step_MOM)")

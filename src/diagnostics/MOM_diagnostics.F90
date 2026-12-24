@@ -1668,20 +1668,22 @@ subroutine post_surface_dyn_diags(IDs, G, diag, sfc_state, ssh)
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
 
   if (IDs%id_ssh > 0) &
-    call post_data(IDs%id_ssh, ssh, diag)
+    call post_data(IDs%id_ssh, ssh, diag, on_device=.true.)
 
   if (IDs%id_ssu > 0) &
-    call post_data(IDs%id_ssu, sfc_state%u, diag)
+    call post_data(IDs%id_ssu, sfc_state%u, diag, on_device=.true.)
 
   if (IDs%id_ssv > 0) &
-    call post_data(IDs%id_ssv, sfc_state%v, diag)
+    call post_data(IDs%id_ssv, sfc_state%v, diag, on_device=.true.)
 
   if (IDs%id_speed > 0) then
-    do j=js,je ; do i=is,ie
+    !$omp target enter data map(alloc: speed)
+    do concurrent (j=js:je, i=is:ie)
       speed(i,j) = sqrt(0.5*((sfc_state%u(I-1,j)**2) + (sfc_state%u(I,j)**2)) + &
                         0.5*((sfc_state%v(i,J-1)**2) + (sfc_state%v(i,J)**2)))
-    enddo ; enddo
-    call post_data(IDs%id_speed, speed, diag)
+    enddo
+    call post_data(IDs%id_speed, speed, diag, on_device=.true.)
+    !$omp target exit data map(delete: speed)
   endif
 
   if (IDs%id_ssu_east > 0 .or. IDs%id_ssv_north > 0) then
