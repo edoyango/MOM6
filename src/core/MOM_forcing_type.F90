@@ -3084,7 +3084,7 @@ end subroutine mech_forcing_diags
 
 !> Offer buoyancy forcing fields for diagnostics for those
 !! fields registered as part of register_forcing_type_diags.
-subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, handles, enthalpy)
+subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, handles, enthalpy, on_device)
   type(forcing), target, intent(in)    :: fluxes_in !< A structure containing thermodynamic forcing fields
   type(surface),         intent(in)    :: sfc_state !< A structure containing fields that
                                                     !! describe the surface state of the ocean.
@@ -3098,6 +3098,13 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
                                                     !! by the coupler. Diagnostics net_heat_surface and
                                                     !! heat_content_surfwater are computed using
                                                     !! heat_content_evap instead of heat_content_massout.
+  logical,     optional, intent(in   ) :: on_device !< If true, some of the sums and global integrals are
+                                                    !! found on the OpenMP device (default false).  The
+                                                    !! caller must then have made fluxes_in, its water, heat,
+                                                    !! heat content and salt flux arrays, sfc_state and
+                                                    !! sfc_state%frazil present and current there, as well
+                                                    !! as on the host, where the other diagnostics are found.
+                                                    !! This is ignored with rotated indices.
 
   ! local variables
   type(ocean_grid_type), pointer :: G   ! Grid metric on model index map
@@ -3112,6 +3119,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
   real :: I_dt            ! inverse time step [T-1 ~> s-1]
   integer :: turns        ! Number of index quarter turns
   logical :: mom_enthalpy ! If true (default) enthalpy terms are computed in MOM6
+  logical :: dev          ! True if the loops over res and the global integrals run on the device
   integer :: i, j, is, ie, js, je
 
   call cpu_clock_begin(handles%id_clock_forcing)
@@ -3121,6 +3129,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
   ! NOTE: post_data expects data to be on the rotated index map, so any
   !   rotations must be applied before saving the output.
   turns = diag%G%HI%turns
+  dev = .false. ; if (present(on_device)) dev = on_device .and. (turns == 0)
   if (turns /= 0) then
     G => diag%G
     allocate(fluxes)
@@ -3134,12 +3143,18 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
   I_dt    = 1.0 / fluxes%dt_buoy_accum
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
 
+  ! An if clause here makes nvfortran (26.9, 26.11) also map the array descriptor, without unmapping it.
+  !$ if (dev) then
+    !$omp target enter data map(alloc: res)
+  !$ endif
+
   call enable_averages(fluxes%dt_buoy_accum, time_end, diag)
   ! if (query_averaging_enabled(diag)) then
 
     ! post the diagnostics for surface mass fluxes ==================================
 
     if (handles%id_prcme > 0 .or. handles%id_total_prcme > 0 .or. handles%id_prcme_ga > 0) then
+      !$omp target teams loop collapse(2) if(dev)
       do j=js,je ; do i=is,ie
         res(i,j) = 0.0
         if (associated(fluxes%lprec))       res(i,j) = res(i,j) + fluxes%lprec(i,j)
@@ -3153,18 +3168,19 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
         if (associated(fluxes%vprec))       res(i,j) = res(i,j) + fluxes%vprec(i,j)
         if (associated(fluxes%seaice_melt)) res(i,j) = res(i,j) + fluxes%seaice_melt(i,j)
       enddo ; enddo
-      if (handles%id_prcme > 0) call post_data(handles%id_prcme, res, diag)
+      if (handles%id_prcme > 0) call post_data(handles%id_prcme, res, diag, on_device=dev)
       if (handles%id_total_prcme > 0) then
-        total_mass_flux = global_area_integral(res, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        total_mass_flux = global_area_integral(res, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_total_prcme, total_mass_flux, diag)
       endif
       if (handles%id_prcme_ga > 0) then
-        ave_mass_flux = global_area_mean(res, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        ave_mass_flux = global_area_mean(res, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_prcme_ga, ave_mass_flux, diag)
       endif
     endif
 
     if (handles%id_net_massout > 0 .or. handles%id_total_net_massout > 0) then
+      !$omp target teams loop collapse(2) if(dev)
       do j=js,je ; do i=is,ie
         res(i,j) = 0.0
         if (associated(fluxes%lprec)) then
@@ -3180,9 +3196,9 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
           if (fluxes%seaice_melt(i,j) < 0.0) res(i,j) = res(i,j) + fluxes%seaice_melt(i,j)
         endif
       enddo ; enddo
-      if (handles%id_net_massout > 0) call post_data(handles%id_net_massout, res, diag)
+      if (handles%id_net_massout > 0) call post_data(handles%id_net_massout, res, diag, on_device=dev)
       if (handles%id_total_net_massout > 0) then
-        total_mass_flux = global_area_integral(res, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        total_mass_flux = global_area_integral(res, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_total_net_massout, total_mass_flux, diag)
       endif
     endif
@@ -3191,6 +3207,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
       call post_data(handles%id_massout_flux, fluxes%netMassOut, diag)
 
     if (handles%id_net_massin > 0 .or. handles%id_total_net_massin > 0) then
+      !$omp target teams loop collapse(2) if(dev)
       do j=js,je ; do i=is,ie
         res(i,j) = 0.0
         if (associated(fluxes%fprec)) res(i,j) = res(i,j) + fluxes%fprec(i,j)
@@ -3213,9 +3230,9 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
           if (fluxes%seaice_melt(i,j) > 0.0) res(i,j) = res(i,j) + fluxes%seaice_melt(i,j)
         endif
       enddo ; enddo
-      if (handles%id_net_massin > 0) call post_data(handles%id_net_massin, res, diag)
+      if (handles%id_net_massin > 0) call post_data(handles%id_net_massin, res, diag, on_device=dev)
       if (handles%id_total_net_massin > 0) then
-        total_mass_flux = global_area_integral(res, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        total_mass_flux = global_area_integral(res, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_total_net_massin, total_mass_flux, diag)
       endif
     endif
@@ -3226,7 +3243,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
     if ((handles%id_evap > 0) .and. associated(fluxes%evap)) &
       call post_data(handles%id_evap, fluxes%evap, diag)
     if ((handles%id_total_evap > 0) .and. associated(fluxes%evap)) then
-      total_mass_flux = global_area_integral(fluxes%evap, G, tmp_scale=US%RZ_T_to_kg_m2s)
+      total_mass_flux = global_area_integral(fluxes%evap, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
       call post_data(handles%id_total_evap, total_mass_flux, diag)
     endif
     if ((handles%id_evap_ga > 0) .and. associated(fluxes%evap)) then
@@ -3235,16 +3252,17 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
     endif
 
     if (associated(fluxes%lprec) .and. associated(fluxes%fprec)) then
+      !$omp target teams loop collapse(2) if(dev)
       do j=js,je ; do i=is,ie
         res(i,j) = fluxes%lprec(i,j) + fluxes%fprec(i,j)
       enddo ; enddo
-      if (handles%id_precip > 0) call post_data(handles%id_precip, res, diag)
+      if (handles%id_precip > 0) call post_data(handles%id_precip, res, diag, on_device=dev)
       if (handles%id_total_precip > 0) then
-        total_mass_flux = global_area_integral(res, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        total_mass_flux = global_area_integral(res, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_total_precip, total_mass_flux, diag)
       endif
       if (handles%id_precip_ga > 0) then
-        ave_mass_flux = global_area_mean(res, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        ave_mass_flux = global_area_mean(res, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_precip_ga, ave_mass_flux, diag)
       endif
     endif
@@ -3252,7 +3270,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
     if (associated(fluxes%lprec)) then
       if (handles%id_lprec > 0) call post_data(handles%id_lprec, fluxes%lprec, diag)
       if (handles%id_total_lprec > 0) then
-        total_mass_flux = global_area_integral(fluxes%lprec, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        total_mass_flux = global_area_integral(fluxes%lprec, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_total_lprec, total_mass_flux, diag)
       endif
       if (handles%id_lprec_ga > 0) then
@@ -3264,7 +3282,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
     if (associated(fluxes%fprec)) then
       if (handles%id_fprec > 0) call post_data(handles%id_fprec, fluxes%fprec, diag)
       if (handles%id_total_fprec > 0) then
-        total_mass_flux = global_area_integral(fluxes%fprec, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        total_mass_flux = global_area_integral(fluxes%fprec, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_total_fprec, total_mass_flux, diag)
       endif
       if (handles%id_fprec_ga > 0) then
@@ -3276,7 +3294,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
     if (associated(fluxes%vprec)) then
       if (handles%id_vprec > 0) call post_data(handles%id_vprec, fluxes%vprec, diag)
       if (handles%id_total_vprec > 0) then
-        total_mass_flux = global_area_integral(fluxes%vprec, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        total_mass_flux = global_area_integral(fluxes%vprec, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_total_vprec, total_mass_flux, diag)
       endif
       if (handles%id_vprec_ga > 0) then
@@ -3288,7 +3306,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
     if (associated(fluxes%lrunoff)) then
     if (handles%id_lrunoff > 0) call post_data(handles%id_lrunoff, fluxes%lrunoff, diag)
       if (handles%id_total_lrunoff > 0) then
-        total_mass_flux = global_area_integral(fluxes%lrunoff, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        total_mass_flux = global_area_integral(fluxes%lrunoff, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_total_lrunoff, total_mass_flux, diag)
       endif
     endif
@@ -3304,7 +3322,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
     if (associated(fluxes%frunoff)) then
       if (handles%id_frunoff > 0) call post_data(handles%id_frunoff, fluxes%frunoff, diag)
       if (handles%id_total_frunoff > 0) then
-        total_mass_flux = global_area_integral(fluxes%frunoff, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        total_mass_flux = global_area_integral(fluxes%frunoff, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_total_frunoff, total_mass_flux, diag)
       endif
     endif
@@ -3320,7 +3338,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
     if (associated(fluxes%seaice_melt)) then
       if (handles%id_seaice_melt > 0) call post_data(handles%id_seaice_melt, fluxes%seaice_melt, diag)
       if (handles%id_total_seaice_melt > 0) then
-        total_mass_flux = global_area_integral(fluxes%seaice_melt, G, tmp_scale=US%RZ_T_to_kg_m2s)
+        total_mass_flux = global_area_integral(fluxes%seaice_melt, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
         call post_data(handles%id_total_seaice_melt, total_mass_flux, diag)
       endif
     endif
@@ -3430,6 +3448,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
 
     if (handles%id_net_heat_surface > 0 .or. handles%id_total_net_heat_surface > 0 .or. &
         handles%id_net_heat_surface_ga > 0. ) then
+      !$omp target teams loop collapse(2) if(dev)
       do j=js,je ; do i=is,ie
         res(i,j) = 0.0
         if (associated(fluxes%LW))               res(i,j) = res(i,j) + fluxes%lw(i,j)
@@ -3463,14 +3482,14 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
         endif
         if (associated(fluxes%heat_added)) res(i,j) = res(i,j) + fluxes%heat_added(i,j)
       enddo ; enddo
-      if (handles%id_net_heat_surface > 0) call post_data(handles%id_net_heat_surface, res, diag)
+      if (handles%id_net_heat_surface > 0) call post_data(handles%id_net_heat_surface, res, diag, on_device=dev)
 
       if (handles%id_total_net_heat_surface > 0) then
-        total_heat_flux = global_area_integral(res, G, tmp_scale=US%QRZ_T_to_W_m2)
+        total_heat_flux = global_area_integral(res, G, tmp_scale=US%QRZ_T_to_W_m2, on_device=dev)
         call post_data(handles%id_total_net_heat_surface, total_heat_flux, diag)
       endif
       if (handles%id_net_heat_surface_ga > 0) then
-        ave_heat_flux = global_area_mean(res, G, tmp_scale=US%QRZ_T_to_W_m2)
+        ave_heat_flux = global_area_mean(res, G, tmp_scale=US%QRZ_T_to_W_m2, on_device=dev)
         call post_data(handles%id_net_heat_surface_ga, ave_heat_flux, diag)
       endif
     endif
@@ -3501,6 +3520,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
 
     ! for OMIP, hfrunoffds = heat content of liquid plus frozen runoff
     if (handles%id_hfrunoffds > 0) then
+      !$omp target teams loop collapse(2) if(dev)
       do j=js,je ; do i=is,ie
         res(i,j) = 0.0
         if (associated(fluxes%heat_content_lrunoff)) res(i,j) = res(i,j) + fluxes%heat_content_lrunoff(i,j)
@@ -3508,18 +3528,19 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
         if (associated(fluxes%heat_content_lrunoff_glc)) res(i,j) = res(i,j) + fluxes%heat_content_lrunoff_glc(i,j)
         if (associated(fluxes%heat_content_frunoff_glc)) res(i,j) = res(i,j) + fluxes%heat_content_frunoff_glc(i,j)
       enddo ; enddo
-      call post_data(handles%id_hfrunoffds, res, diag)
+      call post_data(handles%id_hfrunoffds, res, diag, on_device=dev)
     endif
 
     ! for OMIP, hfrainds = heat content of lprec + fprec + cond
     if (handles%id_hfrainds > 0) then
+      !$omp target teams loop collapse(2) if(dev)
       do j=js,je ; do i=is,ie
         res(i,j) = 0.0
         if (associated(fluxes%heat_content_lprec)) res(i,j) = res(i,j) + fluxes%heat_content_lprec(i,j)
         if (associated(fluxes%heat_content_fprec)) res(i,j) = res(i,j) + fluxes%heat_content_fprec(i,j)
         if (associated(fluxes%heat_content_cond)) res(i,j) = res(i,j) + fluxes%heat_content_cond(i,j)
       enddo ; enddo
-      call post_data(handles%id_hfrainds, res, diag)
+      call post_data(handles%id_hfrainds, res, diag, on_device=dev)
     endif
 
     if ((handles%id_LwLatSens > 0) .and. associated(fluxes%lw) .and. &
@@ -3560,7 +3581,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
       call post_data(handles%id_sw_nir, fluxes%sw_nir_dir+fluxes%sw_nir_dif, diag)
     endif
     if ((handles%id_total_sw > 0) .and. associated(fluxes%sw)) then
-      total_heat_flux = global_area_integral(fluxes%sw, G, tmp_scale=US%QRZ_T_to_W_m2)
+      total_heat_flux = global_area_integral(fluxes%sw, G, tmp_scale=US%QRZ_T_to_W_m2, on_device=dev)
       call post_data(handles%id_total_sw, total_heat_flux, diag)
     endif
     if ((handles%id_sw_ga > 0) .and. associated(fluxes%sw)) then
@@ -3572,7 +3593,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
       call post_data(handles%id_lw, fluxes%lw, diag)
     endif
     if ((handles%id_total_lw > 0) .and. associated(fluxes%lw)) then
-      total_heat_flux = global_area_integral(fluxes%lw, G, tmp_scale=US%QRZ_T_to_W_m2)
+      total_heat_flux = global_area_integral(fluxes%lw, G, tmp_scale=US%QRZ_T_to_W_m2, on_device=dev)
       call post_data(handles%id_total_lw, total_heat_flux, diag)
     endif
     if ((handles%id_lw_ga > 0) .and. associated(fluxes%lw)) then
@@ -3584,7 +3605,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
       call post_data(handles%id_lat, fluxes%latent, diag)
     endif
     if ((handles%id_total_lat > 0) .and. associated(fluxes%latent)) then
-      total_heat_flux = global_area_integral(fluxes%latent, G, tmp_scale=US%QRZ_T_to_W_m2)
+      total_heat_flux = global_area_integral(fluxes%latent, G, tmp_scale=US%QRZ_T_to_W_m2, on_device=dev)
       call post_data(handles%id_total_lat, total_heat_flux, diag)
     endif
     if ((handles%id_lat_ga > 0) .and. associated(fluxes%latent)) then
@@ -3596,7 +3617,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
       call post_data(handles%id_lat_evap, fluxes%latent_evap_diag, diag)
     endif
     if ((handles%id_total_lat_evap > 0) .and. associated(fluxes%latent_evap_diag)) then
-      total_heat_flux = global_area_integral(fluxes%latent_evap_diag, G, tmp_scale=US%QRZ_T_to_W_m2)
+      total_heat_flux = global_area_integral(fluxes%latent_evap_diag, G, tmp_scale=US%QRZ_T_to_W_m2, on_device=dev)
       call post_data(handles%id_total_lat_evap, total_heat_flux, diag)
     endif
 
@@ -3604,7 +3625,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
       call post_data(handles%id_lat_fprec, fluxes%latent_fprec_diag, diag)
     endif
     if ((handles%id_total_lat_fprec > 0) .and. associated(fluxes%latent_fprec_diag)) then
-      total_heat_flux = global_area_integral(fluxes%latent_fprec_diag, G, tmp_scale=US%QRZ_T_to_W_m2)
+      total_heat_flux = global_area_integral(fluxes%latent_fprec_diag, G, tmp_scale=US%QRZ_T_to_W_m2, on_device=dev)
       call post_data(handles%id_total_lat_fprec, total_heat_flux, diag)
     endif
 
@@ -3612,7 +3633,7 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
       call post_data(handles%id_lat_frunoff, fluxes%latent_frunoff_diag, diag)
     endif
     if (handles%id_total_lat_frunoff > 0 .and. associated(fluxes%latent_frunoff_diag)) then
-      total_heat_flux = global_area_integral(fluxes%latent_frunoff_diag, G, tmp_scale=US%QRZ_T_to_W_m2)
+      total_heat_flux = global_area_integral(fluxes%latent_frunoff_diag, G, tmp_scale=US%QRZ_T_to_W_m2, on_device=dev)
       call post_data(handles%id_total_lat_frunoff, total_heat_flux, diag)
     endif
 
@@ -3633,12 +3654,12 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
     endif
 
     if ((handles%id_total_seaice_melt_heat > 0) .and. associated(fluxes%seaice_melt_heat)) then
-      total_heat_flux = global_area_integral(fluxes%seaice_melt_heat, G, tmp_scale=US%QRZ_T_to_W_m2)
+      total_heat_flux = global_area_integral(fluxes%seaice_melt_heat, G, tmp_scale=US%QRZ_T_to_W_m2, on_device=dev)
       call post_data(handles%id_total_seaice_melt_heat, total_heat_flux, diag)
     endif
 
     if ((handles%id_total_sens > 0) .and. associated(fluxes%sens)) then
-      total_heat_flux = global_area_integral(fluxes%sens, G, tmp_scale=US%QRZ_T_to_W_m2)
+      total_heat_flux = global_area_integral(fluxes%sens, G, tmp_scale=US%QRZ_T_to_W_m2, on_device=dev)
       call post_data(handles%id_total_sens, total_heat_flux, diag)
     endif
     if ((handles%id_sens_ga > 0) .and. associated(fluxes%sens)) then
@@ -3661,21 +3682,21 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
     if ((handles%id_saltflux > 0) .and. associated(fluxes%salt_flux)) &
       call post_data(handles%id_saltflux, fluxes%salt_flux, diag)
     if ((handles%id_total_saltflux > 0) .and. associated(fluxes%salt_flux)) then
-      total_salt_flux = global_area_integral(fluxes%salt_flux, G, tmp_scale=US%RZ_T_to_kg_m2s)
+      total_salt_flux = global_area_integral(fluxes%salt_flux, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
       call post_data(handles%id_total_saltflux, total_salt_flux, diag)
     endif
 
     if ((handles%id_saltFluxAdded > 0) .and. associated(fluxes%salt_flux_added)) &
       call post_data(handles%id_saltFluxAdded, fluxes%salt_flux_added, diag)
     if ((handles%id_total_saltFluxAdded > 0) .and. associated(fluxes%salt_flux_added)) then
-      total_salt_flux = global_area_integral(fluxes%salt_flux_added, G, tmp_scale=US%RZ_T_to_kg_m2s)
+      total_salt_flux = global_area_integral(fluxes%salt_flux_added, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
       call post_data(handles%id_total_saltFluxAdded, total_salt_flux, diag)
     endif
 
     if (handles%id_saltFluxIn > 0 .and. associated(fluxes%salt_flux_in)) &
       call post_data(handles%id_saltFluxIn, fluxes%salt_flux_in, diag)
     if ((handles%id_total_saltFluxIn > 0) .and. associated(fluxes%salt_flux_in)) then
-      total_salt_flux = global_area_integral(fluxes%salt_flux_in, G, tmp_scale=US%RZ_T_to_kg_m2s)
+      total_salt_flux = global_area_integral(fluxes%salt_flux_in, G, tmp_scale=US%RZ_T_to_kg_m2s, on_device=dev)
       call post_data(handles%id_total_saltFluxIn, total_salt_flux, diag)
     endif
 
@@ -3753,6 +3774,10 @@ subroutine forcing_diagnostics(fluxes_in, sfc_state, G_in, US, time_end, diag, h
 
   ! endif  ! query_averaging_enabled
   call disable_averaging(diag)
+
+  !$ if (dev) then
+    !$omp target exit data map(delete: res)
+  !$ endif
 
   if (turns /= 0) then
     call deallocate_forcing_type(fluxes)
