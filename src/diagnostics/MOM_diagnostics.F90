@@ -1731,28 +1731,31 @@ subroutine post_surface_thermo_diags(IDs, G, GV, US, diag, dt_int, sfc_state, tv
 
   ! area mean SSH
   if (IDs%id_ssh_ga > 0) then
-    ssh_ga = global_area_mean(ssh, G, tmp_scale=US%Z_to_m)
+    ssh_ga = global_area_mean(ssh, G, tmp_scale=US%Z_to_m, on_device=.true.)
     call post_data(IDs%id_ssh_ga, ssh_ga, diag)
   endif
 
   ! post the dynamic sea level, zos, and zossq.
   ! zos is ave_ssh with sea ice inverse barometer removed, and with zero global area mean.
   if (IDs%id_zos > 0 .or. IDs%id_zossq > 0) then
-    zos_area_mean = global_area_mean(ssh_ibc, G, tmp_scale=US%Z_to_m)
-    do j=js,je ; do i=is,ie
+    zos_area_mean = global_area_mean(ssh_ibc, G, tmp_scale=US%Z_to_m, on_device=.true.)
+    !$omp target enter data map(alloc: zos, work_2d)
+    do concurrent (j=js:je, i=is:ie)
       zos(i,j) = ssh_ibc(i,j) - G%mask2dT(i,j)*zos_area_mean
-    enddo ; enddo
-    if (IDs%id_zos > 0) call post_data(IDs%id_zos, zos, diag)
+    enddo
+    if (IDs%id_zos > 0) call post_data(IDs%id_zos, zos, diag, on_device=.true.)
     if (IDs%id_zossq > 0) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie)
         work_2d(i,j) = zos(i,j)*zos(i,j)
-      enddo ; enddo
-      call post_data(IDs%id_zossq, work_2d, diag)
+      enddo
+      call post_data(IDs%id_zossq, work_2d, diag, on_device=.true.)
     endif
+    !$omp target exit data map(delete: zos, work_2d)
   endif
 
   ! post total volume of the liquid ocean
   if (IDs%id_volo > 0) then
+    !$omp target update from(ssh)
     do j=js,je ; do i=is,ie
       work_2d(i,j) = G%mask2dT(i,j) * (ssh(i,j) + G%bathyT(i,j))
     enddo ; enddo

@@ -1195,9 +1195,6 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
 
     call cpu_clock_begin(id_clock_diagnostics)
 
-    !$omp target update from(ssh) &
-    !$omp   if (CS%time_in_cycle > 0. .or. CS%time_in_thermo_cycle > 0.)
-
     if (CS%time_in_cycle > 0.0) then
       !$omp target update if(allocated(sfc_state_diag%u)) from(sfc_state_diag%u)
       !$omp target update if(allocated(sfc_state_diag%v)) from(sfc_state_diag%v)
@@ -1206,7 +1203,6 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
     endif
 
     if (CS%time_in_thermo_cycle > 0.0) then
-      !$omp target update from(CS%ave_ssh_ibc)
       !$omp target update if(allocated(sfc_state_diag%SST)) from(sfc_state_diag%SST)
       !$omp target update if(allocated(sfc_state_diag%SSS)) from(sfc_state_diag%SSS)
       call enable_averages(CS%time_in_thermo_cycle, Time_local, CS%diag)
