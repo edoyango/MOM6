@@ -1162,7 +1162,6 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
       call adjust_ssh_for_p_atm(CS%tv, G, GV, US, CS%ave_ssh_ibc, fluxes%p_surf_SSH, &
                                 CS%calc_rho_for_sea_lev)
     endif
-    !$omp target exit data map(delete: ssh)
   endif
 
   if (do_dyn .and. CS%interp_p_surf) then ; do j=jsd,jed ; do i=isd,ied
@@ -1213,9 +1212,6 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
                                      sfc_state_diag, CS%tv, ssh, CS%ave_ssh_ibc)
     endif
 
-    !$omp target exit data map(delete: ssh) &
-    !$omp   if (CS%time_in_cycle > 0. .or. CS%time_in_thermo_cycle > 0.)
-
     call disable_averaging(CS%diag)
     call cpu_clock_end(id_clock_diagnostics)
     if (CS%rotate_index) then
@@ -1223,6 +1219,7 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
     endif
     if (showCallTree) call callTree_waypoint("Done with end cycle diagnostics (step_MOM)")
   endif
+  !$omp target exit data map(delete: ssh) if (CS%time_in_cycle > 0.)
 
   ! Accumulate the surface fluxes for assessing conservation
   if (do_thermo .and. fluxes%fluxes_used) then
