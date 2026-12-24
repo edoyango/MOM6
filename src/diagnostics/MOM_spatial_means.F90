@@ -37,7 +37,7 @@ public :: array_global_min_max
 contains
 
 !> Return the global area mean of a variable, perhaps with a change of units. This uses reproducing sums.
-function global_area_mean(var, G, scale, tmp_scale, unscale)
+function global_area_mean(var, G, scale, tmp_scale, unscale, on_device)
   type(ocean_grid_type),             intent(in)  :: G    !< The ocean's grid structure
   real, dimension(SZI_(G),SZJ_(G)),  intent(in)  :: var  !< The variable to average in arbitrary units [a],
                                                          !! or arbitrary rescaled units [A ~> a] if unscale
@@ -56,6 +56,8 @@ function global_area_mean(var, G, scale, tmp_scale, unscale)
                                                          !! tmp_scale is also present [B A-1 ~> b a-1].
                                                          !! Here scale and unscale are synonymous, but unscale
                                                          !! is preferred and takes precedence.
+  logical,                 optional, intent(in)  :: on_device !< If true, var is current on the OpenMP device and
+                                                         !! the mean is found there.  The default is false.
   real :: global_area_mean  ! The mean of the variable in arbitrary unscaled units [a] or scaled units [A ~> a]
                             ! or [B ~> b], depending on which optional arguments are provided
 
@@ -67,8 +69,12 @@ function global_area_mean(var, G, scale, tmp_scale, unscale)
                                           ! scaled cell integral in [A L2 ~> a m2] or [B L2 ~> b m2]
   real :: scalefac   ! A scaling factor for the variable that is not reversed [a A-1 ~> 1] or [B A-1 ~> b a-1] or [1]
   real :: temp_scale ! A temporary scaling factor [a A-1 ~> 1] or [b B-1 ~> 1] or [1]
-  integer :: i, j, is, ie, js, je
+  !$ logical :: dev  ! True if the cell integrals are found on the device
+  integer :: i, j, is, ie, js, je, isr, ier, jsr, jer
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+  isr = is - (G%isd-1) ; ier = ie - (G%isd-1) ; jsr = js - (G%jsd-1) ; jer = je - (G%jsd-1)
+
+  !$ dev = .false. ; if (present(on_device)) dev = on_device
 
   temp_scale = 1.0 ; if (present(tmp_scale)) temp_scale = tmp_scale
 
@@ -76,12 +82,20 @@ function global_area_mean(var, G, scale, tmp_scale, unscale)
   if (present(unscale)) then ; scalefac = unscale
   elseif (present(scale)) then ; scalefac = scale ; endif
 
-  tmpForSumming(:,:) = 0.
+  ! An if clause here makes nvfortran (26.9, 26.11) also map the array descriptor, without unmapping it.
+  !$ if (dev) then
+    !$omp target enter data map(alloc: tmpForSumming)
+  !$ endif
+  !$omp target teams loop collapse(2) if(dev)
   do j=js,je ; do i=is,ie
     tmpForSumming(i,j) = var(i,j) * (scalefac * G%areaT(i,j) * G%mask2dT(i,j))
   enddo ; enddo
 
-  global_area_mean = reproducing_sum(tmpForSumming, unscale=temp_scale*G%US%L_to_m**2) * G%IareaT_global
+  global_area_mean = reproducing_sum(tmpForSumming, isr, ier, jsr, jer, &
+                                     unscale=temp_scale*G%US%L_to_m**2) * G%IareaT_global
+  !$ if (dev) then
+    !$omp target exit data map(delete: tmpForSumming)
+  !$ endif
 
 end function global_area_mean
 
@@ -163,7 +177,7 @@ end function global_area_mean_u
 !! By default the integral uses the masked area from the grid, but an alternate could be used instead.
 !! The presence of the optional tmp_scale argument determines whether the returned value is in scaled
 !! (if it is present) or unscaled units for both the variable itself and for the area in the integral.
-function global_area_integral(var, G, scale, area, tmp_scale, unscale)
+function global_area_integral(var, G, scale, area, tmp_scale, unscale, on_device)
   type(ocean_grid_type),            intent(in)  :: G     !< The ocean's grid structure
   real, dimension(SZI_(G),SZJ_(G)), intent(in)  :: var   !< The variable to integrate in arbitrary units [a],
                                                          !! or arbitrary rescaled units [A ~> a] if unscale
@@ -183,6 +197,9 @@ function global_area_integral(var, G, scale, area, tmp_scale, unscale)
                                                          !! tmp_scale is also present [B A-1 ~> b a-1].
                                                          !! Here scale and unscale are synonymous, but unscale
                                                          !! is preferred and takes precedence if both are present.
+  logical,                optional, intent(in)  :: on_device !< If true, var (and area) are current on the OpenMP
+                                                         !! device and the integral is found there.
+                                                         !! The default is false.
   real :: global_area_integral !< The returned area integral, usually in the units of var times an area,
                                !! [a m2] or [A L2 ~> a m2] or [B L2 ~> b m2], depending on which optional
                                !! arguments are provided
@@ -207,8 +224,12 @@ function global_area_integral(var, G, scale, area, tmp_scale, unscale)
   !      False         |      False       | [m2 L-2 ~> 1]           | [a m2]                      |
   !____________________|__________________|_________________________|_____________________________!
   real :: temp_scale ! A temporary scaling factor [a m2 L-2 A-1 ~> 1] or [b m2 L-2 B-1 ~> 1] or [1]
-  integer :: i, j, is, ie, js, je
+  !$ logical :: dev  ! True if the cell integrals are found on the device
+  integer :: i, j, is, ie, js, je, isr, ier, jsr, jer
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+  isr = is - (G%isd-1) ; ier = ie - (G%isd-1) ; jsr = js - (G%jsd-1) ; jer = je - (G%jsd-1)
+
+  !$ dev = .false. ; if (present(on_device)) dev = on_device
 
   if (present(tmp_scale)) then
     temp_scale = G%US%L_to_m**2 * tmp_scale  ! Units of [a m2 A-1 L-2 ~> 1] or [b m2 B-1 L-2 ~> 1]
@@ -220,18 +241,26 @@ function global_area_integral(var, G, scale, area, tmp_scale, unscale)
   if (present(unscale)) then ; scalefac = scalefac * unscale
   elseif (present(scale)) then ; scalefac = scalefac * scale ; endif
 
-  tmpForSumming(:,:) = 0.
+  ! An if clause here makes nvfortran (26.9, 26.11) also map the array descriptor, without unmapping it.
+  !$ if (dev) then
+    !$omp target enter data map(alloc: tmpForSumming)
+  !$ endif
   if (present(area)) then
+    !$omp target teams loop collapse(2) if(dev)
     do j=js,je ; do i=is,ie
       tmpForSumming(i,j) = var(i,j) * (scalefac * area(i,j))
     enddo ; enddo
   else
+    !$omp target teams loop collapse(2) if(dev)
     do j=js,je ; do i=is,ie
       tmpForSumming(i,j) = var(i,j) * (scalefac * G%areaT(i,j) * G%mask2dT(i,j))
     enddo ; enddo
   endif
 
-  global_area_integral = reproducing_sum(tmpForSumming, unscale=temp_scale)
+  global_area_integral = reproducing_sum(tmpForSumming, isr, ier, jsr, jer, unscale=temp_scale)
+  !$ if (dev) then
+    !$omp target exit data map(delete: tmpForSumming)
+  !$ endif
 
 end function global_area_integral
 
