@@ -663,6 +663,8 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
       call post_data(CS%id_h_Rlay, work_3d, CS%diag)
     endif
 
+    ! TODO: Remove this once uh_rho and vh_rho are calculated on the device.
+    !$omp target update from(uh, vh) if (any([CS%id_uh_Rlay, CS%id_vh_Rlay] > 0))
     if (CS%id_uh_Rlay > 0) then
       ! Calculate zonal transports in potential density coordinates [H L2 T-1 ~> m3 s-1 or kg s-1].
       k_list = nz/2
